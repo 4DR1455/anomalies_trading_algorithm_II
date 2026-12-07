@@ -25,6 +25,7 @@ pub struct RegimeSizingParams {
     pub sigmoid_center: f64,
     pub ramp_up_alpha: f64,
     pub stale_cooldown_cycles: u64,
+    pub bear_stale_order_max_age_seconds: u64,
 }
 
 impl Default for RegimeSizingParams {
@@ -41,6 +42,7 @@ impl Default for RegimeSizingParams {
             sigmoid_center: 0.25,
             ramp_up_alpha: 0.01,
             stale_cooldown_cycles: 1440,
+            bear_stale_order_max_age_seconds: 14400,
         }
     }
 }
@@ -226,6 +228,14 @@ impl AppConfig {
         if !rs.ramp_up_alpha.is_finite() || rs.ramp_up_alpha <= 0.0 || rs.ramp_up_alpha > 1.0 {
             return Err(
                 "regime_sizing.ramp_up_alpha must be finite and in (0.0, 1.0]".to_string(),
+            );
+        }
+        if params.stale_order_max_age_seconds > 0
+            && rs.bear_stale_order_max_age_seconds > params.stale_order_max_age_seconds
+        {
+            return Err(
+                "regime_sizing.bear_stale_order_max_age_seconds must be <= stale_order_max_age_seconds"
+                    .to_string(),
             );
         }
         Ok(())

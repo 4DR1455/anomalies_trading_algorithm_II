@@ -449,16 +449,22 @@ impl<C: AlpacaApi> TradingEngine<C> {
             warn!("Failed to persist kalman_state.json: {}", e);
         }
 
-        // 3. Full Broker Reconciliation, Exit Monitoring, 12h Stale Liquidation, Adoption & Orphan Protection
+        // 3. Full Broker Reconciliation, Exit Monitoring, Regime-Aware Stale Liquidation (12h / 4h bear), Adoption & Orphan Protection
         let stale_before = self
             .trades_history
             .iter()
             .filter(|h| h.status == HuntStatus::LiquidatedStale)
             .count();
 
+        let effective_stale_max = self
+            .regime_ctrl
+            .effective_stale_order_max_age_seconds(self.params.stale_order_max_age_seconds);
+        let mut cycle_params = self.params.clone();
+        cycle_params.stale_order_max_age_seconds = effective_stale_max;
+
         let (pending_updated, mut broker_telemetry) = reconcile_and_maintain_positions(
             &self.client,
-            &self.params,
+            &cycle_params,
             &mut self.trades_history,
             &mut self.fee_tracker,
             fair_price_d,
@@ -534,7 +540,7 @@ impl<C: AlpacaApi> TradingEngine<C> {
             .max(Decimal::ZERO);
 
         info!(
-            "[{}] Bid=${:.2} Ask=${:.2} | Kalman=${:.2} | Margin={:+.4}% | Pos={:.4} ({}) | Cap=${}/${}",
+            "[{}] Bid=${:.2} Ask=${:.2} | Kalman=${:.2} | Margin={:+.4}% | Pos={:.4} ({}) | Cap=${}/${} | Stale={:.0}h{}",
             now_dt.format("%Y-%m-%d %H:%M:%S"),
             bid_f,
             ask_f,
@@ -547,7 +553,9 @@ impl<C: AlpacaApi> TradingEngine<C> {
                 format!("DRIFT={:+.4}", broker_telemetry.reconciliation.untracked_qty)
             },
             hunt_cap_usd.round_dp(0),
-            total_exposure_cap_usd.round_dp(0)
+            total_exposure_cap_usd.round_dp(0),
+            (effective_stale_max as f64) / 3600.0,
+            if self.regime_ctrl.is_bearish() { "(bear)" } else { "" }
         );
 
         // 4. Process Kalman Signal

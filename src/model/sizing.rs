@@ -415,6 +415,29 @@ impl RegimeNotionalController {
             .clamp(min_exp_dec, max_exp_dec)
             .max(hunt_cap)
     }
+
+    /// Returns `true` strictly when the market trend is downward (`ema_fast < ema_slow`
+    /// after at least 2 valid observations).
+    pub fn is_bearish(&self) -> bool {
+        self.state.sample_count >= 2
+            && self.state.ema_fast.is_finite()
+            && self.state.ema_slow.is_finite()
+            && self.state.ema_fast < self.state.ema_slow
+    }
+
+    /// Returns the active stale-order liquidation window in seconds:
+    /// tightens from `base_max_age` (12h) to `bear_stale_order_max_age_seconds` (4h)
+    /// strictly when the market is trending downward (`is_bearish()`).
+    pub fn effective_stale_order_max_age_seconds(&self, base_max_age: u64) -> u64 {
+        if base_max_age == 0 {
+            return 0;
+        }
+        if self.is_bearish() && self.params.bear_stale_order_max_age_seconds > 0 {
+            base_max_age.min(self.params.bear_stale_order_max_age_seconds)
+        } else {
+            base_max_age
+        }
+    }
 }
 
 #[cfg(test)]
@@ -639,5 +662,40 @@ mod tests {
         );
         assert_eq!(eq, d("40"));
         assert!(eq * d("73.33") <= d("3000"));
+    }
+
+    #[test]
+    fn test_regime_controller_bear_only_4h_stale_window() {
+        let params = RegimeSizingParams {
+            ema_fast_cycles: 5,
+            ema_slow_cycles: 20,
+            bear_stale_order_max_age_seconds: 14400, // 4h
+            ..Default::default()
+        };
+
+        let mut ctrl = RegimeNotionalController::new(params, None);
+
+        // Before 2 samples -> not bearish, keeps 12h (43200s)
+        assert!(!ctrl.is_bearish());
+        assert_eq!(ctrl.effective_stale_order_max_age_seconds(43200), 43200);
+        ctrl.update(70.0);
+        assert!(!ctrl.is_bearish());
+        assert_eq!(ctrl.effective_stale_order_max_age_seconds(43200), 43200);
+
+        // Rising market -> not bearish, keeps 12h (43200s)
+        for i in 1..=15 {
+            ctrl.update(70.0 + (i as f64) * 0.5);
+        }
+        assert!(!ctrl.is_bearish());
+        assert_eq!(ctrl.effective_stale_order_max_age_seconds(43200), 43200);
+
+        // Falling market -> bearish (`ema_fast < ema_slow`), tightens to 4h (14400s)
+        for i in 1..=30 {
+            ctrl.update(77.5 - (i as f64) * 0.5);
+        }
+        assert!(ctrl.is_bearish());
+        assert_eq!(ctrl.effective_stale_order_max_age_seconds(43200), 14400);
+        // Disabled base (0) stays 0
+        assert_eq!(ctrl.effective_stale_order_max_age_seconds(0), 0);
     }
 }

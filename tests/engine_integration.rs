@@ -2249,6 +2249,7 @@ async fn test_regime_sizing_bear_bull_exposure_cap_and_stale_drop() {
         sigmoid_center: 0.25,
         ramp_up_alpha: 0.5,
         stale_cooldown_cycles: 10,
+        bear_stale_order_max_age_seconds: 14400,
     };
 
     let mock = MockAlpacaClient::new(MockBrokerState {

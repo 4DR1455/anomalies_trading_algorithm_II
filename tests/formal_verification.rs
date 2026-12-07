@@ -5030,7 +5030,9 @@ async fn theorem7_3_decimal_conservation_30000_trials_and_exposure_audit() {
 #[tokio::test]
 async fn theorem7_4_zero_regression_on_theorems_1_to_6() {
     let params = default_sol_params();
-    let now = Utc::now();
+    let now = DateTime::parse_from_rfc3339("2026-11-25T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
     let mut rng = Rng64::new(0x7401_7402_7403_7404);
 
     // 1. 40 randomized execute_hunt_with_notional_cap runs verifying Theorems 1, 2, 4, 5, 6
