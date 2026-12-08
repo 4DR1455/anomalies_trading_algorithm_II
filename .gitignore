@@ -31,3 +31,9 @@ data/*.json.tmp
 .backups/
 *.log
 .DS_Store
+
+# Offline research & local agent artifacts
+.agents/
+data/research_180d/
+scripts/research_180d/
+
