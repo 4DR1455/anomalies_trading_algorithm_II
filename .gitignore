@@ -1,7 +1,8 @@
-# Environment & API secrets
+# Environment, API secrets & live strategy parameters
 .env
 .env.*
 *.env
+params.json
 
 # Python
 __pycache__/

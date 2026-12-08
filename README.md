@@ -422,5 +422,5 @@ Specialized AI agents collaborate across distinct roles to research, challenge, 
 
 ---
 
-*Disclaimer: This software is designed for quantitative research and algorithmic trading. Ensure all parameters are thoroughly tested on paper accounts before deploying capital.*
+*Disclaimer: This software is provided strictly for quantitative research, educational, and personal experimentation purposes. It does not constitute financial, investment, or trading advice, nor a recommendation or solicitation to invest in or use this bot. You are solely responsible for your own trades, parameter choices, and financial decisions. Ensure all parameters are thoroughly tested on paper accounts before deploying real capital.*
 
