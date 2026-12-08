@@ -579,7 +579,7 @@ async fn finalize_filled_exit<C: AlpacaApi>(
         .or_else(|| sell_order.created_at.clone())
         .unwrap_or_else(|| now_str.to_string());
 
-    let is_market = sell_order.order_type == "market";
+    let is_market = sell_order.order_type.eq_ignore_ascii_case("market");
     let actual_cfee = fetch_actual_cfee_usd(client, &[sell_order.id.as_str()], is_crypto).await;
     if let Some(fee) = actual_cfee {
         calibrate_fee_tracker_from_sell(fee_tracker, fee, fill_px * fill_qty, is_market);
@@ -611,9 +611,13 @@ async fn finalize_filled_exit<C: AlpacaApi>(
     hunt.pnl_pct = Some(pnl_pct);
     hunt.gross_pnl = Some(gross_pnl);
     hunt.fees_usd = Some(fees_usd);
-    hunt.status = classify_filled_exit_status(hunt.adopted_from_broker, net_pnl);
+    hunt.status = if is_market && !hunt.adopted_from_broker {
+        HuntStatus::LiquidatedStale
+    } else {
+        classify_filled_exit_status(hunt.adopted_from_broker, net_pnl)
+    };
 
-    if !hunt.adopted_from_broker && net_pnl <= Decimal::ZERO {
+    if !hunt.adopted_from_broker && !is_market && net_pnl <= Decimal::ZERO {
         warn!(
             "[EXIT NON-PROFITABLE CLOSURE] Hunt {} classified as {} instead of Completed (Net PnL: ${}, fill_qty={}, buy_qty={})",
             hunt.id,
@@ -1166,86 +1170,105 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                         buy_qty
                     };
 
-                    let existing_target = hunt.sell_price;
-                    let exit_px = resolve_profitable_exit_price(
-                        rem_buy_qty,
-                        buy_px,
-                        re_qty,
-                        target_fair_price,
-                        existing_target,
-                        bid,
-                        fee_tracker,
-                        is_crypto,
-                    );
-
-                    let (sell_ord_opt, submitted_qty, actual_exit_px) =
-                        submit_exit_sell_with_retry(
-                            client,
-                            symbol,
-                            rem_buy_qty,
-                            re_qty,
-                            exit_px,
-                            limit_tif,
-                            2,
-                            |adj_qty| {
-                                try_resolve_profitable_exit_price(
-                                    rem_buy_qty,
-                                    buy_px,
-                                    adj_qty,
-                                    target_fair_price,
-                                    existing_target,
-                                    fee_tracker,
-                                    is_crypto,
-                                )
-                            },
-                        )
-                        .await;
-
-                    if let Some(sell_ord) = sell_ord_opt {
-                        if filled_so_far > Decimal::ZERO {
-                            hunt.buy_qty = rem_buy_qty.max(submitted_qty);
-                        }
-                        hunt.sell_order_id = Some(sell_ord.id.clone());
-                        hunt.qty = submitted_qty;
-                        hunt.sell_price = Some(actual_exit_px);
-                        hunt.filled_exit_qty = Decimal::ZERO;
-
-                        if sell_ord.is_filled() {
-                            cycle_closed_order_ids.insert(sell_ord.id.clone());
-                            finalize_filled_exit(
-                                client,
-                                hunt,
-                                &sell_ord,
-                                actual_exit_px,
-                                submitted_qty,
-                                fee_tracker,
-                                is_crypto,
-                                &now_str,
-                            )
-                            .await;
-                        } else {
-                            hunt.status = HuntStatus::OpenExitPending;
-                            info!(
-                                "[EXIT RE-RAISED] Hunt {}: New SELL {} @ ${} ({})",
-                                hunt.id,
-                                format_order_qty(submitted_qty, is_crypto),
-                                format_tick_price(actual_exit_px),
-                                sell_ord.id
-                            );
-                        }
-                        avail_pool =
-                            floor_qty((avail_pool - submitted_qty).max(Decimal::ZERO), decimals);
-                        history_changed = true;
-                    } else {
+                    if chk_sell.order_type.eq_ignore_ascii_case("market") {
+                        warn!(
+                            "[STALE MARKET RECOVERY] Hunt {} deferred market sell {} ended '{}' with {} remaining; returning to ExitSubmitPending (not overwriting with limit sell).",
+                            hunt.id,
+                            sell_oid,
+                            chk_sell.status,
+                            format_order_qty(re_qty, is_crypto)
+                        );
                         if filled_so_far > Decimal::ZERO {
                             hunt.buy_qty = rem_buy_qty.max(re_qty);
                         }
                         hunt.sell_order_id = None;
                         hunt.qty = re_qty;
-                        hunt.sell_price = Some(exit_px);
                         hunt.filled_exit_qty = Decimal::ZERO;
                         hunt.status = HuntStatus::ExitSubmitPending;
+                        deferred_exit_recovery = true;
                         history_changed = true;
+                    } else {
+                        let existing_target = hunt.sell_price;
+                        let exit_px = resolve_profitable_exit_price(
+                            rem_buy_qty,
+                            buy_px,
+                            re_qty,
+                            target_fair_price,
+                            existing_target,
+                            bid,
+                            fee_tracker,
+                            is_crypto,
+                        );
+
+                        let (sell_ord_opt, submitted_qty, actual_exit_px) =
+                            submit_exit_sell_with_retry(
+                                client,
+                                symbol,
+                                rem_buy_qty,
+                                re_qty,
+                                exit_px,
+                                limit_tif,
+                                2,
+                                |adj_qty| {
+                                    try_resolve_profitable_exit_price(
+                                        rem_buy_qty,
+                                        buy_px,
+                                        adj_qty,
+                                        target_fair_price,
+                                        existing_target,
+                                        fee_tracker,
+                                        is_crypto,
+                                    )
+                                },
+                            )
+                            .await;
+
+                        if let Some(sell_ord) = sell_ord_opt {
+                            if filled_so_far > Decimal::ZERO {
+                                hunt.buy_qty = rem_buy_qty.max(submitted_qty);
+                            }
+                            hunt.sell_order_id = Some(sell_ord.id.clone());
+                            hunt.qty = submitted_qty;
+                            hunt.sell_price = Some(actual_exit_px);
+                            hunt.filled_exit_qty = Decimal::ZERO;
+
+                            if sell_ord.is_filled() {
+                                cycle_closed_order_ids.insert(sell_ord.id.clone());
+                                finalize_filled_exit(
+                                    client,
+                                    hunt,
+                                    &sell_ord,
+                                    actual_exit_px,
+                                    submitted_qty,
+                                    fee_tracker,
+                                    is_crypto,
+                                    &now_str,
+                                )
+                                .await;
+                            } else {
+                                hunt.status = HuntStatus::OpenExitPending;
+                                info!(
+                                    "[EXIT RE-RAISED] Hunt {}: New SELL {} @ ${} ({})",
+                                    hunt.id,
+                                    format_order_qty(submitted_qty, is_crypto),
+                                    format_tick_price(actual_exit_px),
+                                    sell_ord.id
+                                );
+                            }
+                            avail_pool =
+                                floor_qty((avail_pool - submitted_qty).max(Decimal::ZERO), decimals);
+                            history_changed = true;
+                        } else {
+                            if filled_so_far > Decimal::ZERO {
+                                hunt.buy_qty = rem_buy_qty.max(re_qty);
+                            }
+                            hunt.sell_order_id = None;
+                            hunt.qty = re_qty;
+                            hunt.sell_price = Some(exit_px);
+                            hunt.filled_exit_qty = Decimal::ZERO;
+                            hunt.status = HuntStatus::ExitSubmitPending;
+                            history_changed = true;
+                        }
                     }
                 } else {
                     // Shares genuinely no longer exist at broker (liquidated externally/manually)
@@ -1310,6 +1333,12 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                 } else {
                     None
                 };
+                let is_market = chk_sell.order_type.eq_ignore_ascii_case("market");
+                let fallback_sell_rate = if is_market {
+                    fee_tracker.taker_fee_rate()
+                } else {
+                    fee_tracker.maker_fee_rate()
+                };
                 let (net_pnl, pnl_pct, gross_pnl, fees_usd) = compute_net_trade_pnl(
                     buy_px,
                     fill_px,
@@ -1317,7 +1346,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                     sold_qty,
                     is_crypto,
                     fee_tracker.maker_fee_rate(),
-                    fee_tracker.maker_fee_rate(),
+                    fallback_sell_rate,
                     actual_cfee,
                     buy_fee_deducted,
                 );
@@ -1337,6 +1366,8 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                 hunt.fees_usd = Some(fees_usd);
                 hunt.status = if hunt.adopted_from_broker {
                     HuntStatus::AdoptedClosed
+                } else if is_market && filled_so_far > Decimal::ZERO {
+                    HuntStatus::LiquidatedStale
                 } else if filled_so_far > Decimal::ZERO && net_pnl > Decimal::ZERO {
                     HuntStatus::Completed
                 } else {
@@ -1360,10 +1391,13 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
 
             // Enforce stale order liquidation timeout anchored strictly to `hunt.buy_timestamp`
             // (so re-raised or deferred exit orders never reset the hunt's clock).
+            // Never cancel an in-flight `"market"` liquidation order deferred by Step A or Step B (`CE-5.3`).
             let created_dt = parse_iso_timestamp(Some(&hunt.buy_timestamp))
                 .or_else(|| parse_iso_timestamp(chk_sell.created_at.as_deref()));
 
-            if let Some(created) = created_dt {
+            if chk_sell.order_type.eq_ignore_ascii_case("market") {
+                deferred_exit_recovery = true;
+            } else if let Some(created) = created_dt {
                 let age_secs = (now_dt - created).num_seconds();
                 if stale_max_age > 0 && age_secs >= stale_max_age {
                     info!(

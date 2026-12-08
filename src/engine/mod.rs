@@ -449,7 +449,7 @@ impl<C: AlpacaApi> TradingEngine<C> {
             warn!("Failed to persist kalman_state.json: {}", e);
         }
 
-        // 3. Full Broker Reconciliation, Exit Monitoring, Regime-Aware Stale Liquidation (12h / 4h bear), Adoption & Orphan Protection
+        // 3. Full Broker Reconciliation, Exit Monitoring, Regime-Aware Stale Liquidation (12h / 6h bear via bear_stale_order_max_age_seconds), Adoption & Orphan Protection
         let stale_before = self
             .trades_history
             .iter()
