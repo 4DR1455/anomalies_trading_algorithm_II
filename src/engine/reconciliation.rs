@@ -2,9 +2,10 @@ use crate::alpaca::client::{ACTIVITY_PAGE_SIZE, MAX_ACTIVITY_PAGES};
 use crate::alpaca::{AlpacaApi, Order, OrderRequest};
 use crate::config::StrategyParams;
 use crate::model::{
-    ceil_to_tick, compute_guaranteed_profitable_exit_price, compute_net_trade_pnl, floor_qty,
-    format_order_qty, format_tick_price, get_tick_size, is_dust_qty, FeeTracker, PricingError,
-    CFEE_CEIL_BUFFER_USD, CRYPTO_TIER1_TAKER_FEE_RATE, MIN_NET_PROFIT_MARGIN,
+    ceil_to_tick, compute_guaranteed_profitable_exit_price, compute_net_trade_pnl,
+    discounted_fair_price, floor_qty, format_order_qty, format_tick_price, get_tick_size,
+    is_dust_qty, FeeTracker, PricingError, CFEE_CEIL_BUFFER_USD, CRYPTO_TIER1_TAKER_FEE_RATE,
+    MIN_NET_PROFIT_MARGIN,
 };
 use crate::state::{HuntStatus, StateStore, TradeRecord};
 use crate::telemetry::BrokerTelemetry;
@@ -668,6 +669,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
     let limit_tif = params.limit_tif();
     let market_tif = params.market_tif();
     let stale_max_age = params.stale_order_max_age_seconds as i64;
+    let target_fair_price = discounted_fair_price(fair_price, params.exit_fair_discount);
     let now_str = now_dt.to_rfc3339();
 
     let mut history_changed = false;
@@ -706,7 +708,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
         .unwrap_or(Decimal::ZERO);
 
     // =========================================================================
-    // STEP A: Retry hunts stuck in `ExitSubmitPending`
+    // STEP A: Retry hunts stuck in `ExitSubmitPending` (with stale aging)
     // =========================================================================
     for hunt in trades_history.iter_mut() {
         if hunt.status != HuntStatus::ExitSubmitPending {
@@ -772,12 +774,216 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
         } else {
             sell_qty
         };
+
+        // Enforce stale liquidation timeout even while stuck in `ExitSubmitPending`
+        // (anchored strictly to `hunt.buy_timestamp`, with full CE-5.3 terminal/partial guards).
+        if stale_max_age > 0 {
+            if let Some(buy_dt) = parse_iso_timestamp(Some(&hunt.buy_timestamp)) {
+                let age_secs = (now_dt - buy_dt).num_seconds();
+                if age_secs >= stale_max_age {
+                    info!(
+                        "[STEP A STALE LIQUIDATION] Hunt {} stuck in ExitSubmitPending age {:.2}h >= {:.2}h. Liquidating {} {} at MARKET...",
+                        hunt.id,
+                        (age_secs as f64) / 3600.0,
+                        (stale_max_age as f64) / 3600.0,
+                        format_order_qty(sell_qty, is_crypto),
+                        symbol
+                    );
+
+                    let mkt_req = OrderRequest {
+                        symbol: symbol.to_string(),
+                        qty: format_order_qty(sell_qty, is_crypto),
+                        side: "sell".to_string(),
+                        order_type: "market".to_string(),
+                        time_in_force: market_tif.to_string(),
+                        limit_price: None,
+                        client_order_id: Some(format!("stale-stepa-{}", Uuid::new_v4())),
+                        extended_hours: None,
+                    };
+
+                    match client.submit_order(&mkt_req).await {
+                        Ok(mkt_ord) => {
+                            let mkt_id = mkt_ord.id.clone();
+                            let mkt_term = if !mkt_id.is_empty() {
+                                wait_for_terminal_order(
+                                    client,
+                                    &mkt_id,
+                                    timing.terminal_wait_market,
+                                    timing.poll_interval,
+                                    Some(mkt_ord.clone()),
+                                )
+                                .await
+                                .unwrap_or(mkt_ord)
+                            } else {
+                                mkt_ord
+                            };
+
+                            if !mkt_term.is_terminal() {
+                                warn!(
+                                    "[STEP A STALE LIQUIDATION PENDING] Market sell {} for Hunt {} still non-terminal ('{}'); deferring to next cycle.",
+                                    mkt_id, hunt.id, mkt_term.status
+                                );
+                                if !mkt_id.is_empty() {
+                                    hunt.sell_order_id = Some(mkt_id);
+                                    hunt.qty = sell_qty;
+                                    hunt.filled_exit_qty = floor_qty(mkt_term.filled_qty, decimals);
+                                    hunt.status = if mkt_term.filled_qty > Decimal::ZERO {
+                                        HuntStatus::ExitPartiallyFilled
+                                    } else {
+                                        HuntStatus::OpenExitPending
+                                    };
+                                    avail_pool = floor_qty(
+                                        (avail_pool - sell_qty).max(Decimal::ZERO),
+                                        decimals,
+                                    );
+                                } else {
+                                    hunt.sell_order_id = None;
+                                    hunt.qty = sell_qty;
+                                    hunt.filled_exit_qty = Decimal::ZERO;
+                                    hunt.status = HuntStatus::ExitSubmitPending;
+                                }
+                                deferred_exit_recovery = true;
+                                history_changed = true;
+                                continue;
+                            }
+
+                            if !mkt_id.is_empty() {
+                                cycle_closed_order_ids.insert(mkt_id.clone());
+                            }
+
+                            if !mkt_term.is_filled() && mkt_term.filled_qty <= Decimal::ZERO {
+                                error!(
+                                    "[STEP A STALE LIQUIDATION REJECTED] Market sell {} for Hunt {} ended '{}' with 0 fills; keeping ExitSubmitPending.",
+                                    mkt_id, hunt.id, mkt_term.status
+                                );
+                                hunt.sell_order_id = None;
+                                hunt.qty = sell_qty;
+                                hunt.filled_exit_qty = Decimal::ZERO;
+                                hunt.status = HuntStatus::ExitSubmitPending;
+                                history_changed = true;
+                                continue;
+                            }
+
+                            if !mkt_term.is_filled() && mkt_term.filled_qty > Decimal::ZERO {
+                                let mkt_rem = floor_qty(
+                                    (sell_qty - mkt_term.filled_qty).max(Decimal::ZERO),
+                                    decimals,
+                                );
+                                if !is_dust_qty(mkt_rem, ref_price, is_crypto) {
+                                    warn!(
+                                        "[STEP A STALE LIQUIDATION PARTIAL] Market sell {} for Hunt {} ended '{}' filling {}/{}; keeping remaining {} as ExitSubmitPending.",
+                                        mkt_id,
+                                        hunt.id,
+                                        mkt_term.status,
+                                        mkt_term.filled_qty,
+                                        sell_qty,
+                                        mkt_rem
+                                    );
+                                    if sell_qty > Decimal::ZERO {
+                                        hunt.buy_qty = floor_qty(
+                                            (buy_qty_eff * (mkt_rem / sell_qty)).max(mkt_rem),
+                                            decimals,
+                                        );
+                                    }
+                                    hunt.sell_order_id = None;
+                                    hunt.qty = mkt_rem;
+                                    hunt.filled_exit_qty = Decimal::ZERO;
+                                    hunt.status = HuntStatus::ExitSubmitPending;
+                                    avail_pool = floor_qty(
+                                        (avail_pool - mkt_term.filled_qty).max(Decimal::ZERO),
+                                        decimals,
+                                    );
+                                    history_changed = true;
+                                    continue;
+                                }
+                            }
+
+                            let mkt_filled_qty = if mkt_term.filled_qty > Decimal::ZERO {
+                                mkt_term.filled_qty
+                            } else {
+                                sell_qty
+                            };
+                            let mkt_fill_px = mkt_term
+                                .filled_avg_price
+                                .filter(|p| *p > Decimal::ZERO)
+                                .unwrap_or(ref_price);
+                            let mkt_time = mkt_term
+                                .filled_at
+                                .clone()
+                                .unwrap_or_else(|| now_str.clone());
+
+                            let actual_cfee =
+                                fetch_actual_cfee_usd(client, &[mkt_id.as_str()], is_crypto).await;
+                            if let Some(fee) = actual_cfee {
+                                calibrate_fee_tracker_from_sell(
+                                    fee_tracker,
+                                    fee,
+                                    mkt_fill_px * mkt_filled_qty,
+                                    true,
+                                );
+                            }
+
+                            let (net_pnl, pnl_pct, gross_pnl, fees_usd) = compute_net_trade_pnl(
+                                buy_px,
+                                mkt_fill_px,
+                                buy_qty_eff,
+                                mkt_filled_qty,
+                                is_crypto,
+                                fee_tracker.maker_fee_rate(),
+                                fee_tracker.taker_fee_rate(),
+                                actual_cfee,
+                                hunt.buy_fee_already_deducted.unwrap_or(false),
+                            );
+
+                            if !mkt_id.is_empty() {
+                                hunt.sell_order_id = Some(mkt_id);
+                            }
+                            hunt.sell_price = Some(mkt_fill_px.round_dp_with_strategy(
+                                4,
+                                RoundingStrategy::MidpointNearestEven,
+                            ));
+                            hunt.qty = floor_qty(mkt_filled_qty, decimals);
+                            hunt.filled_exit_qty = floor_qty(mkt_filled_qty, decimals);
+                            hunt.sell_timestamp = Some(mkt_time);
+                            hunt.pnl = Some(net_pnl);
+                            hunt.pnl_pct = Some(pnl_pct);
+                            hunt.gross_pnl = Some(gross_pnl);
+                            hunt.fees_usd = Some(fees_usd);
+                            hunt.status = HuntStatus::LiquidatedStale;
+                            avail_pool = floor_qty(
+                                (avail_pool - mkt_filled_qty).max(Decimal::ZERO),
+                                decimals,
+                            );
+                            history_changed = true;
+
+                            info!(
+                                "[STEP A LIQUIDATED STALE] Hunt {}: Market sold {} @ ${} (Net PnL: ${}, Fees: ${})",
+                                hunt.id,
+                                format_order_qty(mkt_filled_qty, is_crypto),
+                                format_tick_price(mkt_fill_px),
+                                net_pnl,
+                                fees_usd
+                            );
+                            continue;
+                        }
+                        Err(le) => {
+                            error!(
+                                "[STEP A STALE LIQUIDATION ERROR] Market sell failed for Hunt {}: {}",
+                                hunt.id, le
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         let existing_target = hunt.sell_price;
         let exit_px = resolve_profitable_exit_price(
             buy_qty_eff,
             buy_px,
             sell_qty,
-            fair_price,
+            target_fair_price,
             existing_target,
             ref_price,
             fee_tracker,
@@ -803,7 +1009,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                     buy_qty_eff,
                     buy_px,
                     adj_qty,
-                    fair_price,
+                    target_fair_price,
                     existing_target,
                     fee_tracker,
                     is_crypto,
@@ -965,7 +1171,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                         rem_buy_qty,
                         buy_px,
                         re_qty,
-                        fair_price,
+                        target_fair_price,
                         existing_target,
                         bid,
                         fee_tracker,
@@ -986,7 +1192,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                                     rem_buy_qty,
                                     buy_px,
                                     adj_qty,
-                                    fair_price,
+                                    target_fair_price,
                                     existing_target,
                                     fee_tracker,
                                     is_crypto,
@@ -1152,9 +1358,10 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                 }
             }
 
-            // Enforce 12-hour Stale Order Liquidation timeout
-            let created_dt = parse_iso_timestamp(chk_sell.created_at.as_deref())
-                .or_else(|| parse_iso_timestamp(Some(&hunt.buy_timestamp)));
+            // Enforce stale order liquidation timeout anchored strictly to `hunt.buy_timestamp`
+            // (so re-raised or deferred exit orders never reset the hunt's clock).
+            let created_dt = parse_iso_timestamp(Some(&hunt.buy_timestamp))
+                .or_else(|| parse_iso_timestamp(chk_sell.created_at.as_deref()));
 
             if let Some(created) = created_dt {
                 let age_secs = (now_dt - created).num_seconds();
@@ -1756,7 +1963,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                     reconstructed_buy_qty,
                     pricing_buy_px,
                     orphan_avail,
-                    fair_price,
+                    target_fair_price,
                     None,
                     cur_px,
                     fee_tracker,
@@ -1821,7 +2028,7 @@ pub async fn reconcile_and_maintain_positions<C: AlpacaApi>(
                             reconstructed_buy_qty,
                             pricing_buy_px,
                             adj_qty,
-                            fair_price,
+                            target_fair_price,
                             None,
                             fee_tracker,
                             is_crypto,

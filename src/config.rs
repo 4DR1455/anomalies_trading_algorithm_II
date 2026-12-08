@@ -54,6 +54,10 @@ pub struct StrategyParams {
     pub max_shares: f64,
     pub min_margin: f64,
     pub max_margin: f64,
+    #[serde(default)]
+    pub exit_fair_discount: f64,
+    #[serde(default)]
+    pub min_entry_spacing_seconds: u64,
     #[serde(default = "default_cycle_seconds")]
     pub cycle_seconds: u64,
     #[serde(default = "default_hidden_mm_timeout")]
@@ -163,6 +167,13 @@ impl AppConfig {
         }
         if !params.max_margin.is_finite() || params.max_margin <= params.min_margin {
             return Err("max_margin must be finite and strictly greater than min_margin".to_string());
+        }
+        if !params.exit_fair_discount.is_finite() || !(0.0..1.0).contains(&params.exit_fair_discount)
+        {
+            return Err("exit_fair_discount must be finite and in [0.0, 1.0)".to_string());
+        }
+        if params.min_entry_spacing_seconds > 86_400 {
+            return Err("min_entry_spacing_seconds must be <= 86400".to_string());
         }
         if !params.level.is_finite() || params.level <= 0.0 {
             return Err("level parameter must be finite and strictly positive".to_string());
@@ -403,6 +414,8 @@ Secret: abcdef123==
             "kalman": { "q_base": 1.5e-7, "r_base": 4.0e-7, "spread_weight": 2.0, "adapt_lambda": 0.20 }
         }"#;
         let base: StrategyParams = serde_json::from_str(json_without_regime).unwrap();
+        assert_eq!(base.exit_fair_discount, 0.0);
+        assert_eq!(base.min_entry_spacing_seconds, 0);
         assert_eq!(base.regime_sizing.min_notional_usd, 3000.0);
         assert_eq!(base.regime_sizing.max_notional_usd, 30000.0);
         assert_eq!(base.regime_sizing.min_total_exposure_usd, 15000.0);
@@ -412,6 +425,31 @@ Secret: abcdef123==
         let prod_params: StrategyParams =
             serde_json::from_str(include_str!("../params.json")).unwrap();
         assert!(AppConfig::validate_params(&prod_params).is_ok());
+        assert_eq!(prod_params.min_margin, 0.0070);
+        assert_eq!(prod_params.exit_fair_discount, 0.0015);
+        assert_eq!(prod_params.min_entry_spacing_seconds, 300);
+        assert_eq!(prod_params.stale_order_max_age_seconds, 43200);
+        assert_eq!(prod_params.kalman.q_base, 7.5e-8);
+        assert_eq!(prod_params.kalman.r_base, 4.8e-6);
+        assert_eq!(prod_params.regime_sizing.max_notional_usd, 7500.0);
+        assert_eq!(prod_params.regime_sizing.max_total_exposure_usd, 45000.0);
+        assert_eq!(prod_params.regime_sizing.bear_stale_order_max_age_seconds, 21600);
+
+        let mut bad = base.clone();
+        bad.exit_fair_discount = f64::NAN;
+        assert!(AppConfig::validate_params(&bad).is_err());
+
+        let mut bad = base.clone();
+        bad.exit_fair_discount = -0.0001;
+        assert!(AppConfig::validate_params(&bad).is_err());
+
+        let mut bad = base.clone();
+        bad.exit_fair_discount = 1.0;
+        assert!(AppConfig::validate_params(&bad).is_err());
+
+        let mut bad = base.clone();
+        bad.min_entry_spacing_seconds = 86_401;
+        assert!(AppConfig::validate_params(&bad).is_err());
 
         let mut bad = base.clone();
         bad.regime_sizing.min_notional_usd = 9.99;

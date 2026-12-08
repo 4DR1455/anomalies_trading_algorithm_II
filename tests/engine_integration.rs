@@ -34,6 +34,8 @@ fn default_sol_params() -> StrategyParams {
         max_shares: 1.0,
         min_margin: 0.0036,
         max_margin: 0.0250,
+        exit_fair_discount: 0.0,
+        min_entry_spacing_seconds: 0,
         cycle_seconds: 30,
         hidden_mm_timeout_seconds: 20,
         stale_order_max_age_seconds: 43200,
@@ -66,6 +68,8 @@ struct MockBrokerState {
     portfolio_history: PortfolioHistory,
     activities: Vec<AccountActivity>,
     buy_fee_rate: Decimal,
+    buy_unfilled_once: bool,
+    omit_buy_filled_at: bool,
     market_sell_id_override: Option<String>,
     market_sell_fill_price: Decimal,
     market_sell_cfee_rate: Decimal,
@@ -104,6 +108,8 @@ impl Default for MockBrokerState {
             portfolio_history: PortfolioHistory::default(),
             activities: Vec::new(),
             buy_fee_rate: CRYPTO_TIER1_MAKER_FEE_RATE,
+            buy_unfilled_once: false,
+            omit_buy_filled_at: false,
             market_sell_id_override: None,
             market_sell_fill_price: d("73.50"),
             market_sell_cfee_rate: CRYPTO_TIER1_TAKER_FEE_RATE,
@@ -250,6 +256,32 @@ impl AlpacaApi for MockAlpacaClient {
             let seq = st.next_order_seq;
             st.next_order_seq += 1;
             let oid = format!("buy-ord-{:04}", seq);
+            if st.buy_unfilled_once {
+                st.buy_unfilled_once = false;
+                let ord = Order {
+                    id: oid.clone(),
+                    client_order_id: req.client_order_id.clone(),
+                    created_at: Some("2026-11-24T10:00:00Z".to_string()),
+                    updated_at: Some("2026-11-24T10:00:00Z".to_string()),
+                    submitted_at: Some("2026-11-24T10:00:00Z".to_string()),
+                    filled_at: None,
+                    expired_at: None,
+                    canceled_at: None,
+                    failed_at: None,
+                    symbol: req.symbol.clone(),
+                    qty,
+                    filled_qty: Decimal::ZERO,
+                    filled_avg_price: None,
+                    order_class: Some("simple".to_string()),
+                    side: "buy".to_string(),
+                    order_type: req.order_type.clone(),
+                    time_in_force: req.time_in_force.clone(),
+                    limit_price: limit_px,
+                    status: "new".to_string(),
+                };
+                st.orders.insert(oid, ord.clone());
+                return Ok(ord);
+            }
             let fill_px = limit_px.unwrap_or(st.default_quote.ask_price);
             let net_qty = if is_crypto {
                 floor_qty(qty * (Decimal::ONE - st.buy_fee_rate), 9)
@@ -294,7 +326,11 @@ impl AlpacaApi for MockAlpacaClient {
                 created_at: Some("2026-11-24T10:00:00Z".to_string()),
                 updated_at: Some("2026-11-24T10:00:01Z".to_string()),
                 submitted_at: Some("2026-11-24T10:00:00Z".to_string()),
-                filled_at: Some("2026-11-24T10:00:01Z".to_string()),
+                filled_at: if st.omit_buy_filled_at {
+                    None
+                } else {
+                    Some("2026-11-24T10:00:01Z".to_string())
+                },
                 expired_at: None,
                 canceled_at: None,
                 failed_at: None,
@@ -2428,4 +2464,519 @@ async fn test_regime_sizing_bear_bull_exposure_cap_and_stale_drop() {
     assert_eq!(reloaded.regime_ctrl().current_hunt_cap_usd(), d("3000"));
     assert_eq!(reloaded.regime_ctrl().state().stale_cooldown_remaining, 10);
 }
+
+/// Test 14 (C889 Entry Spacing): `min_entry_spacing_seconds = 300` throttles strictly on
+/// `last_buy_fill_time`, NEVER on unfilled/timed-out buy attempts, blocking `< 300s` and allowing `>= 300s`.
+#[tokio::test]
+async fn test_c889_min_entry_spacing_300_throttles_fills_not_attempts() {
+    let tmp = tempdir().unwrap();
+    let mut params = default_sol_params();
+    params.min_margin = 0.0070;
+    params.exit_fair_discount = 0.0015;
+    params.min_entry_spacing_seconds = 300;
+    params.kalman.q_base = 7.5e-8;
+    params.kalman.r_base = 4.8e-6;
+    params.regime_sizing.max_notional_usd = 7500.0;
+    params.regime_sizing.max_total_exposure_usd = 45000.0;
+    params.regime_sizing.bear_stale_order_max_age_seconds = 21600;
+
+    let mock = MockAlpacaClient::new(MockBrokerState {
+        account: Account {
+            equity: d("100000.00"),
+            cash: d("100000.00"),
+            buying_power: d("100000.00"),
+            non_marginable_buying_power: Some(d("100000.00")),
+        },
+        omit_buy_filled_at: true, // Use simulated cycle `now_dt` as buy fill timestamp
+        ..Default::default()
+    });
+
+    let push_quote = |bid: Decimal, count: usize| {
+        let mut st = mock.state.lock().unwrap();
+        for _ in 0..count {
+            st.quote_queue.push_back(QuoteDetail {
+                timestamp: Some("2026-11-24T10:00:00Z".into()),
+                bid_price: bid,
+                ask_price: bid + d("0.02"),
+                bid_size: Some(d("1000")),
+                ask_size: Some(d("1000")),
+            });
+        }
+    };
+
+    let mut engine = TradingEngine::with_client_and_timing(
+        params,
+        tmp.path(),
+        mock.clone(),
+        EngineTiming::fast_for_tests(),
+    );
+
+    let t0 = DateTime::parse_from_rfc3339("2026-11-24T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // Warmup Kalman at $100.01
+    for i in 0..3 {
+        push_quote(d("100.00"), 1);
+        engine
+            .step_cycle_at(t0 + ChronoDuration::seconds(30 * i), None)
+            .await
+            .unwrap();
+    }
+
+    // Step 1 (t0 + 90s): Unfilled buy attempt must NOT trigger 300s spacing cooldown
+    mock.state.lock().unwrap().buy_unfilled_once = true;
+    push_quote(d("98.80"), 2);
+    let snap_unfilled = engine
+        .step_cycle_at(t0 + ChronoDuration::seconds(90), None)
+        .await
+        .unwrap();
+    assert_eq!(snap_unfilled.active_hunts_count, 0);
+    assert!(engine.trades_history().is_empty());
+    let buy_reqs_after_unfilled = mock
+        .state
+        .lock()
+        .unwrap()
+        .submitted_requests
+        .iter()
+        .filter(|r| r.side == "buy")
+        .count();
+    assert_eq!(buy_reqs_after_unfilled, 1);
+
+    // Step 2 (t0 + 120s — only 30s after unfilled attempt!): Filled buy MUST succeed
+    push_quote(d("98.80"), 2);
+    let fill_ts = t0 + ChronoDuration::seconds(120);
+    let snap_fill1 = engine.step_cycle_at(fill_ts, None).await.unwrap();
+    assert_eq!(
+        snap_fill1.active_hunts_count, 1,
+        "Unfilled buy attempt must NOT block next-cycle fill"
+    );
+    assert_eq!(engine.trades_history().len(), 1);
+
+    // Stabilize Kalman back near $100.00 over 4 cycles (fill_ts + 30..120s)
+    for k in 1..=4 {
+        push_quote(d("100.00"), 1);
+        engine
+            .step_cycle_at(fill_ts + ChronoDuration::seconds(30 * k), None)
+            .await
+            .unwrap();
+    }
+
+    let buy_reqs_before_cooldown_probes = mock
+        .state
+        .lock()
+        .unwrap()
+        .submitted_requests
+        .iter()
+        .filter(|r| r.side == "buy")
+        .count();
+
+    // Step 3 (fill_ts + 180s and fill_ts + 270s, both < 300s): BuyAnomaly fires, MUST be throttled!
+    for elapsed_s in [180, 270] {
+        let dip_bid = floor_qty(
+            Decimal::from_f64_retain(engine.filter().state().x_hat * 0.985).unwrap(),
+            2,
+        );
+        push_quote(dip_bid, 1);
+        let snap_blocked = engine
+            .step_cycle_at(fill_ts + ChronoDuration::seconds(elapsed_s), None)
+            .await
+            .unwrap();
+        assert!(
+            snap_blocked.undervaluation_margin >= 0.0070,
+            "Probe at +{}s must trigger BuyAnomaly (got margin {})",
+            elapsed_s,
+            snap_blocked.undervaluation_margin
+        );
+        assert_eq!(
+            snap_blocked.active_hunts_count, 1,
+            "Anomaly at +{}s (<300s after fill) must be blocked",
+            elapsed_s
+        );
+    }
+    let buy_reqs_during_cooldown = mock
+        .state
+        .lock()
+        .unwrap()
+        .submitted_requests
+        .iter()
+        .filter(|r| r.side == "buy")
+        .count();
+    assert_eq!(
+        buy_reqs_during_cooldown, buy_reqs_before_cooldown_probes,
+        "Throttled cycles must not submit any buy orders"
+    );
+
+    // Step 4 (fill_ts + 300s, >= 300s): spacing expires and 2nd hunt MUST open!
+    let dip_bid_2 = floor_qty(
+        Decimal::from_f64_retain(engine.filter().state().x_hat * 0.985).unwrap(),
+        2,
+    );
+    push_quote(dip_bid_2, 2);
+    let snap_fill2 = engine
+        .step_cycle_at(fill_ts + ChronoDuration::seconds(300), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_fill2.active_hunts_count, 2,
+        "Anomaly at exactly +300s (>=300s after fill) must open hunt #2"
+    );
+    assert_eq!(engine.trades_history().len(), 2);
+}
+
+/// Test 15 (C889 Step A Stale Aging): Hunts stuck in `ExitSubmitPending` (including sub-$10
+/// partial remainders) past `stale_max_age` liquidate immediately via MARKET sell to `LiquidatedStale`,
+/// while still obeying `CE-5.3` if the market sell is rejected.
+#[tokio::test]
+async fn test_c889_step_a_exit_submit_pending_stale_aging() {
+    let params = default_sol_params();
+    let now = DateTime::parse_from_rfc3339("2026-11-24T23:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let stale_buy_ts = (now - ChronoDuration::hours(13)).to_rfc3339();
+
+    // Part A: Sub-$10 partial (0.08 SOL @ $72.00 = $5.76 >= $1.00 dust) stuck in ExitSubmitPending -> LiquidatedStale
+    {
+        let mock = MockAlpacaClient::new(MockBrokerState {
+            position: Some(Position {
+                asset_id: Some("sol".into()),
+                symbol: "SOLUSD".into(),
+                exchange: Some("CRYPTO".into()),
+                asset_class: Some("crypto".into()),
+                qty: d("0.08"),
+                qty_available: d("0.08"),
+                avg_entry_price: d("75.00"),
+                side: "long".into(),
+                market_value: Some(d("5.76")),
+                cost_basis: Some(d("6.00")),
+                unrealized_pl: Some(d("-0.24")),
+                current_price: Some(d("72.00")),
+            }),
+            market_sell_fill_price: d("72.00"),
+            ..Default::default()
+        });
+        let mut trades = vec![TradeRecord {
+            id: "stepa-stale-1".into(),
+            symbol: "SOL/USD".into(),
+            buy_order_id: Some("buy-stepa-1".into()),
+            sell_order_id: None,
+            buy_qty: d("0.0802"),
+            qty: d("0.08"),
+            filled_exit_qty: Decimal::ZERO,
+            buy_price: d("75.00"),
+            sell_price: Some(d("75.60")),
+            pnl: None,
+            pnl_pct: None,
+            gross_pnl: None,
+            fees_usd: None,
+            buy_timestamp: stale_buy_ts.clone(),
+            sell_timestamp: None,
+            status: HuntStatus::ExitSubmitPending,
+            adopted_from_broker: false,
+            recovered_orphan: false,
+            buy_fee_already_deducted: Some(true),
+        }];
+        let mut ft = FeeTracker::new();
+        let (changed, tel) = reconcile_and_maintain_positions(
+            &mock,
+            &params,
+            &mut trades,
+            &mut ft,
+            d("72.50"),
+            d("72.00"),
+            now,
+            None,
+            ReconciliationTiming::fast_for_tests(),
+        )
+        .await;
+
+        assert!(changed);
+        assert_eq!(trades[0].status, HuntStatus::LiquidatedStale);
+        assert!(trades[0].sell_order_id.is_some());
+        assert!(trades[0].pnl.unwrap() < Decimal::ZERO);
+        assert_eq!(tel.reconciliation.broker_qty, 0.0);
+
+        let sent = mock.state.lock().unwrap().submitted_requests.clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].order_type, "market");
+    }
+
+    // Part B: CE-5.3 guard in Step A — rejected market sell must NOT fabricate LiquidatedStale
+    {
+        let mock = MockAlpacaClient::new(MockBrokerState {
+            position: Some(Position {
+                asset_id: Some("sol".into()),
+                symbol: "SOLUSD".into(),
+                exchange: Some("CRYPTO".into()),
+                asset_class: Some("crypto".into()),
+                qty: d("50.0"),
+                qty_available: d("50.0"),
+                avg_entry_price: d("75.00"),
+                side: "long".into(),
+                market_value: Some(d("3600.00")),
+                cost_basis: Some(d("3750.00")),
+                unrealized_pl: Some(d("-150.00")),
+                current_price: Some(d("72.00")),
+            }),
+            market_sell_status_override: Some("rejected".into()),
+            ..Default::default()
+        });
+        let mut trades = vec![TradeRecord {
+            id: "stepa-rej-2".into(),
+            symbol: "SOL/USD".into(),
+            buy_order_id: Some("buy-stepa-2".into()),
+            sell_order_id: None,
+            buy_qty: d("50.075"),
+            qty: d("50.0"),
+            filled_exit_qty: Decimal::ZERO,
+            buy_price: d("75.00"),
+            sell_price: Some(d("75.60")),
+            pnl: None,
+            pnl_pct: None,
+            gross_pnl: None,
+            fees_usd: None,
+            buy_timestamp: stale_buy_ts,
+            sell_timestamp: None,
+            status: HuntStatus::ExitSubmitPending,
+            adopted_from_broker: false,
+            recovered_orphan: false,
+            buy_fee_already_deducted: Some(true),
+        }];
+        let mut ft = FeeTracker::new();
+        reconcile_and_maintain_positions(
+            &mock,
+            &params,
+            &mut trades,
+            &mut ft,
+            d("72.50"),
+            d("72.00"),
+            now,
+            None,
+            ReconciliationTiming::fast_for_tests(),
+        )
+        .await;
+
+        assert_eq!(trades[0].status, HuntStatus::ExitSubmitPending);
+        assert!(trades[0].sell_order_id.is_none());
+        assert!(trades[0].pnl.is_none());
+    }
+}
+
+/// Test 16 (C889 Clock Anchor): Re-raised exit sell order (`chk_sell.created_at` = 5m ago)
+/// MUST NOT reset hunt age when `hunt.buy_timestamp` exceeds `stale_max_age`.
+#[tokio::test]
+async fn test_c889_clock_anchor_buy_timestamp_not_reset_by_reraised_sell() {
+    let params = default_sol_params();
+    let now = DateTime::parse_from_rfc3339("2026-11-24T23:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let old_buy_ts = (now - ChronoDuration::hours(13)).to_rfc3339();
+    let recent_sell_ts = (now - ChronoDuration::minutes(5)).to_rfc3339();
+
+    let mut orders = HashMap::new();
+    orders.insert(
+        "reraised-sell-01".into(),
+        Order {
+            id: "reraised-sell-01".into(),
+            client_order_id: None,
+            created_at: Some(recent_sell_ts.clone()),
+            updated_at: Some(recent_sell_ts.clone()),
+            submitted_at: Some(recent_sell_ts),
+            filled_at: None,
+            expired_at: None,
+            canceled_at: None,
+            failed_at: None,
+            symbol: "SOL/USD".into(),
+            qty: d("50.0"),
+            filled_qty: Decimal::ZERO,
+            filled_avg_price: None,
+            order_class: Some("simple".into()),
+            side: "sell".into(),
+            order_type: "limit".into(),
+            time_in_force: "gtc".into(),
+            limit_price: Some(d("76.00")),
+            status: "new".into(),
+        },
+    );
+
+    let mock = MockAlpacaClient::new(MockBrokerState {
+        position: Some(Position {
+            asset_id: Some("sol".into()),
+            symbol: "SOLUSD".into(),
+            exchange: Some("CRYPTO".into()),
+            asset_class: Some("crypto".into()),
+            qty: d("50.0"),
+            qty_available: Decimal::ZERO,
+            avg_entry_price: d("75.00"),
+            side: "long".into(),
+            market_value: Some(d("3600.00")),
+            cost_basis: Some(d("3750.00")),
+            unrealized_pl: Some(d("-150.00")),
+            current_price: Some(d("72.00")),
+        }),
+        orders,
+        market_sell_fill_price: d("72.00"),
+        ..Default::default()
+    });
+
+    let mut trades = vec![TradeRecord {
+        id: "clk00001".into(),
+        symbol: "SOL/USD".into(),
+        buy_order_id: Some("buy-clk-1".into()),
+        sell_order_id: Some("reraised-sell-01".into()),
+        buy_qty: d("50.075"),
+        qty: d("50.0"),
+        filled_exit_qty: Decimal::ZERO,
+        buy_price: d("75.00"),
+        sell_price: Some(d("76.00")),
+        pnl: None,
+        pnl_pct: None,
+        gross_pnl: None,
+        fees_usd: None,
+        buy_timestamp: old_buy_ts,
+        sell_timestamp: None,
+        status: HuntStatus::OpenExitPending,
+        adopted_from_broker: false,
+        recovered_orphan: false,
+        buy_fee_already_deducted: Some(true),
+    }];
+    let mut ft = FeeTracker::new();
+    let (changed, tel) = reconcile_and_maintain_positions(
+        &mock,
+        &params,
+        &mut trades,
+        &mut ft,
+        d("72.50"),
+        d("72.00"),
+        now,
+        None,
+        ReconciliationTiming::fast_for_tests(),
+    )
+    .await;
+
+    assert!(changed);
+    assert_eq!(
+        trades[0].status,
+        HuntStatus::LiquidatedStale,
+        "13h-old buy_timestamp must trigger stale liquidation even when re-raised sell is 5m old"
+    );
+    assert_ne!(trades[0].sell_order_id.as_deref(), Some("reraised-sell-01"));
+    assert!(tel.reconciliation.is_synced);
+    assert_eq!(tel.reconciliation.broker_qty, 0.0);
+}
+
+/// Test 17 (C889 Bull->Bear Reversal): A hunt opened in a bullish regime (`ema_fast >= ema_slow`)
+/// whose `buy_timestamp` exceeds `bear_stale_order_max_age_seconds = 21600` (6h, even though < 12h)
+/// stays open while bullish, and is canceled and market-liquidated immediately (`LiquidatedStale`)
+/// on the very first cycle where `ema_fast < ema_slow`.
+#[tokio::test]
+async fn test_c889_bull_to_bear_6h_reversal_immediate_liquidation() {
+    let tmp = tempdir().unwrap();
+    let mut params = default_sol_params();
+    params.min_margin = 0.0070;
+    params.exit_fair_discount = 0.0015;
+    params.min_entry_spacing_seconds = 300;
+    params.stale_order_max_age_seconds = 43200;
+    params.kalman.q_base = 7.5e-8;
+    params.kalman.r_base = 4.8e-6;
+    params.regime_sizing = RegimeSizingParams {
+        min_notional_usd: 3000.0,
+        max_notional_usd: 7500.0,
+        min_total_exposure_usd: 15000.0,
+        max_total_exposure_usd: 45000.0,
+        ema_fast_cycles: 4,
+        ema_slow_cycles: 20,
+        vol_cycles: 4,
+        sigmoid_k: 2.0,
+        sigmoid_center: 0.25,
+        ramp_up_alpha: 0.5,
+        stale_cooldown_cycles: 1440,
+        bear_stale_order_max_age_seconds: 21600,
+    };
+
+    let mock = MockAlpacaClient::new(MockBrokerState {
+        account: Account {
+            equity: d("1000000.00"),
+            cash: d("1000000.00"),
+            buying_power: d("1000000.00"),
+            non_marginable_buying_power: Some(d("1000000.00")),
+        },
+        omit_buy_filled_at: true,
+        market_sell_fill_price: d("92.00"),
+        ..Default::default()
+    });
+
+    let push_quote = |bid: Decimal, count: usize| {
+        let mut st = mock.state.lock().unwrap();
+        for _ in 0..count {
+            st.quote_queue.push_back(QuoteDetail {
+                timestamp: Some("2026-11-24T10:00:00Z".into()),
+                bid_price: bid,
+                ask_price: bid + d("0.02"),
+                bid_size: Some(d("10000")),
+                ask_size: Some(d("10000")),
+            });
+        }
+    };
+
+    let mut engine = TradingEngine::with_client_and_timing(
+        params,
+        tmp.path(),
+        mock.clone(),
+        EngineTiming::fast_for_tests(),
+    );
+
+    let base_ts = DateTime::parse_from_rfc3339("2026-11-24T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut step = 0i64;
+    let mut next_ts = || {
+        step += 1;
+        base_ts + ChronoDuration::seconds(30 * step)
+    };
+
+    // 1. Build sustained bullish regime (ema_fast > ema_slow)
+    for i in 0..25 {
+        let px = d("95.00") + Decimal::new(i * 25, 2);
+        push_quote(px, 1);
+        engine.step_cycle_at(next_ts(), None).await.unwrap();
+    }
+    assert!(!engine.regime_ctrl().is_bearish());
+
+    // 2. Open hunt on 1.5% dip during bull market
+    let x_hat = engine.filter().state().x_hat;
+    let dip_bid = floor_qty(Decimal::from_f64_retain(x_hat * 0.985).unwrap(), 2);
+    push_quote(dip_bid, 2);
+    let entry_ts = next_ts();
+    let entry_snap = engine.step_cycle_at(entry_ts, None).await.unwrap();
+    assert_eq!(entry_snap.active_hunts_count, 1);
+    assert_eq!(engine.trades_history()[0].status, HuntStatus::OpenExitPending);
+
+    // 3. Advance +6h30m while still bullish -> stays open (< 12h bull limit)
+    let t_bull_hold = entry_ts + ChronoDuration::minutes(390);
+    let hold_px = floor_qty(Decimal::from_f64_retain(x_hat + 1.0).unwrap(), 2);
+    push_quote(hold_px, 1);
+    let hold_snap = engine.step_cycle_at(t_bull_hold, None).await.unwrap();
+    assert!(!engine.regime_ctrl().is_bearish());
+    assert_eq!(hold_snap.active_hunts_count, 1);
+
+    // 4. Market flips bearish (ema_fast < ema_slow) -> immediate liquidation on first bearish cycle
+    let mut t_flip = t_bull_hold;
+    let mut flipped = false;
+    for _ in 0..20 {
+        t_flip += ChronoDuration::seconds(30);
+        push_quote(d("92.00"), 1);
+        let snap = engine.step_cycle_at(t_flip, None).await.unwrap();
+        if engine.regime_ctrl().is_bearish() {
+            assert_eq!(snap.active_hunts_count, 0);
+            assert_eq!(engine.trades_history()[0].status, HuntStatus::LiquidatedStale);
+            assert!(snap.broker.reconciliation.is_synced);
+            assert_eq!(snap.broker.reconciliation.broker_qty, 0.0);
+            flipped = true;
+            break;
+        }
+    }
+    assert!(flipped, "Expected bear crossover and immediate liquidation");
+}
+
 

@@ -27,11 +27,11 @@ use anomalies_trading_engine::model::{
     calculate_dynamic_portfolio_shares, calculate_hidden_mm_buy_price,
     calculate_notional_capped_shares, ceil_to_tick, ceil_usd_cents,
     compute_guaranteed_profitable_exit_price, compute_net_trade_pnl, decimal_from_f64_clean,
-    decimal_to_f64, floor_qty, floor_to_tick, format_tick_price, get_tick_size, is_dust_qty,
-    round_to_tick, AdaptiveKalmanFilter, FeeTracker, PricingError, RegimeNotionalController,
-    RegimeNotionalState, SignalType, ALPACA_CRYPTO_FEE_TIERS, CFEE_CEIL_BUFFER_USD,
-    CRYPTO_TIER1_MAKER_FEE_RATE, CRYPTO_TIER1_TAKER_FEE_RATE, HALF_CENT_USD, MIN_NET_PROFIT_MARGIN,
-    MIN_ORDER_NOTIONAL_USD,
+    decimal_to_f64, discounted_fair_price, floor_qty, floor_to_tick, format_tick_price,
+    get_tick_size, is_dust_qty, round_to_tick, AdaptiveKalmanFilter, FeeTracker, PricingError,
+    RegimeNotionalController, RegimeNotionalState, SignalType, ALPACA_CRYPTO_FEE_TIERS,
+    CFEE_CEIL_BUFFER_USD, CRYPTO_TIER1_MAKER_FEE_RATE, CRYPTO_TIER1_TAKER_FEE_RATE, HALF_CENT_USD,
+    MIN_NET_PROFIT_MARGIN, MIN_ORDER_NOTIONAL_USD,
 };
 use anomalies_trading_engine::state::{HuntStatus, StateStore, TradeRecord};
 use anomalies_trading_engine::telemetry::build_broker_telemetry;
@@ -110,6 +110,8 @@ fn default_sol_params() -> StrategyParams {
         max_shares: 1.0,
         min_margin: 0.0036,
         max_margin: 0.0250,
+        exit_fair_discount: 0.0,
+        min_entry_spacing_seconds: 0,
         cycle_seconds: 30,
         hidden_mm_timeout_seconds: 20,
         stale_order_max_age_seconds: 43200,
@@ -554,8 +556,8 @@ impl AlpacaApi for AdversarialMockBroker {
 fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
     let mut rng = Rng64::new(0x1111_2222_3333_4444);
 
-    // Verify CFEE_CEIL_BUFFER_USD == $0.08 and HALF_CENT_USD == $0.005
-    assert_eq!(CFEE_CEIL_BUFFER_USD, d("0.08"));
+    // Verify CFEE_CEIL_BUFFER_USD == $0.15 and HALF_CENT_USD == $0.005
+    assert_eq!(CFEE_CEIL_BUFFER_USD, d("0.15"));
     assert_eq!(HALF_CENT_USD, d("0.005"));
 
     // Verify Decimal overflow safety returns Err(PricingError::Overflow) cleanly without panicking
@@ -582,7 +584,7 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
     //    - Worst-case Tier 1 taker buy (0.25%) + worst-case Tier 1 taker sell (0.25%)
     let mut trials = 0usize;
     let mut min_single_fill_net_pnl = Decimal::MAX;
-    let mut min_k8_net_pnl = Decimal::MAX;
+    let mut min_k15_net_pnl = Decimal::MAX;
 
     for i in 0..40_000usize {
         let price_f = match i % 5 {
@@ -649,14 +651,14 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
         }
 
         // Invariant B: Single fill (k = 1) under WORST-CASE 0.25% taker sell CFEE
-        // Since S > $0.085 and ceil_cents(G*f) - G*f < $0.01, unrounded net > $0.075 => 2dp >= $0.08!
+        // Since S > $0.155 and ceil_cents(G*f) - G*f < $0.01, unrounded net > $0.145 => 2dp >= $0.15!
         let cost_basis = buy_qty * avg_buy_px;
         let gross_proceeds = sell_qty * exit_px;
         let cfee_k1 = ceil_usd_cents(gross_proceeds * CRYPTO_TIER1_TAKER_FEE_RATE);
         let unrounded_net_k1 = gross_proceeds - cfee_k1 - cost_basis;
         assert!(
-            unrounded_net_k1 > d("0.075"),
-            "Single-fill unrounded net PnL {} <= $0.075 (buy_qty={}, buy_px={}, sell_qty={}, exit_px={})",
+            unrounded_net_k1 > d("0.145"),
+            "Single-fill unrounded net PnL {} <= $0.145 (buy_qty={}, buy_px={}, sell_qty={}, exit_px={})",
             unrounded_net_k1,
             buy_qty,
             avg_buy_px,
@@ -676,8 +678,8 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
             false,
         );
         assert!(
-            net_pnl >= d("0.08"),
-            "Single-fill rounded net_pnl {} < $0.08 (buy_qty={}, buy_px={}, sell_qty={}, exit_px={})",
+            net_pnl >= d("0.15"),
+            "Single-fill rounded net_pnl {} < $0.15 (buy_qty={}, buy_px={}, sell_qty={}, exit_px={})",
             net_pnl,
             buy_qty,
             avg_buy_px,
@@ -688,15 +690,15 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
             min_single_fill_net_pnl = net_pnl;
         }
 
-        // Invariant C: Universal k = 8 adversarial multi-fill floor (EVEN on $1-$15 tiny fills!)
-        let cfee_k8 = adversarial_multifill_cfee(
+        // Invariant C: Universal k = 15 adversarial multi-fill floor (EVEN on $1-$15 tiny fills!)
+        let cfee_k15 = adversarial_multifill_cfee(
             sell_qty,
             exit_px,
             CRYPTO_TIER1_TAKER_FEE_RATE,
-            8,
+            15,
         );
-        let unrounded_net_k8 = gross_proceeds - cfee_k8 - cost_basis;
-        let (rounded_net_k8, _, _, _) = compute_net_trade_pnl(
+        let unrounded_net_k15 = gross_proceeds - cfee_k15 - cost_basis;
+        let (rounded_net_k15, _, _, _) = compute_net_trade_pnl(
             avg_buy_px,
             exit_px,
             buy_qty,
@@ -704,19 +706,19 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
             true,
             buy_fee_rate,
             CRYPTO_TIER1_TAKER_FEE_RATE,
-            Some(cfee_k8),
+            Some(cfee_k15),
             false,
         );
         assert!(
-            unrounded_net_k8 > HALF_CENT_USD && rounded_net_k8 >= d("0.01"),
-            "Universal k=8 bound violated: unrounded={}, rounded={} (gross={}, cost={})",
-            unrounded_net_k8,
-            rounded_net_k8,
+            unrounded_net_k15 > HALF_CENT_USD && rounded_net_k15 >= d("0.01"),
+            "Universal k=15 bound violated: unrounded={}, rounded={} (gross={}, cost={})",
+            unrounded_net_k15,
+            rounded_net_k15,
             gross_proceeds,
             cost_basis
         );
-        if rounded_net_k8 < min_k8_net_pnl {
-            min_k8_net_pnl = rounded_net_k8;
+        if rounded_net_k15 < min_k15_net_pnl {
+            min_k15_net_pnl = rounded_net_k15;
         }
 
         // Invariant D: Verify exact trade-specific k*_2dp(S) = floor(100*S - 0.5) bound!
@@ -726,7 +728,7 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
             .to_usize()
             .unwrap_or(1)
             .max(1);
-        assert!(k_star_2dp >= 8);
+        assert!(k_star_2dp >= 15);
         let k_test = k_star_2dp.min(250);
         let cfee_k = adversarial_multifill_cfee(
             sell_qty,
@@ -812,7 +814,7 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
         .floor()
         .to_usize()
         .unwrap();
-    assert!(deb_k_star_2dp >= 37, "Expected deb40eea k*_2dp >= 37, got {}", deb_k_star_2dp);
+    assert!(deb_k_star_2dp >= 44, "Expected deb40eea k*_2dp >= 44, got {}", deb_k_star_2dp);
     let deb_cfee_ok = adversarial_multifill_cfee(
         deb_sell_qty,
         deb_exit,
@@ -833,18 +835,18 @@ fn theorem1_stress_40000_single_fill_and_k_star_multifill_bounds() {
     assert!(deb_net >= d("0.01"));
 
     println!(
-        "[THEOREM 1 STRESS PROVEN] {} randomized/boundary crypto trials passed single-fill (min=${}), universal k=8 (min=${}), & exact k*_2dp(S) bounds; deb40eea($976) exit=${}, k*_2dp={}",
-        trials, min_single_fill_net_pnl, min_k8_net_pnl, deb_exit, deb_k_star_2dp
+        "[THEOREM 1 STRESS PROVEN] {} randomized/boundary crypto trials passed single-fill (min=${}), universal k=15 (min=${}), & exact k*_2dp(S) bounds; deb40eea($976) exit=${}, k*_2dp={}",
+        trials, min_single_fill_net_pnl, min_k15_net_pnl, deb_exit, deb_k_star_2dp
     );
 }
 
 #[test]
-fn theorem1_regression_ce11_multifill_cfee_008_buffer() {
+fn theorem1_regression_ce11_multifill_cfee_015_buffer() {
     // CE-1.1 REGRESSION PROOF:
-    // With CFEE_CEIL_BUFFER_USD = $0.08 + HALF_CENT_USD = $0.005, universal bound is:
-    //   k*_univ,2dp(G) = 8 + floor(0.03 * G) >= 8 for EVERY G > 0!
-    // Verify BOTH $10.00 minimum order and $12.00 tight order clear k = 1..=8 adversarial fills
-    // with 2dp-rounded net_pnl >= $0.01 (strictly stronger than k <= 7)!
+    // With CFEE_CEIL_BUFFER_USD = $0.15 + HALF_CENT_USD = $0.005, universal bound is:
+    //   k*_univ,2dp(G) = 15 + floor(0.03 * G) >= 15 for EVERY G > 0!
+    // Verify BOTH $10.00 minimum order and $12.00 tight order clear k = 1..=15 adversarial fills
+    // with 2dp-rounded net_pnl >= $0.01!
     for (label, buy_qty, buy_px) in [
         ("$10.00 min order", d("0.13889"), d("72.00")),
         ("$12.00 tight order", d("0.16667"), d("72.00")),
@@ -863,7 +865,7 @@ fn theorem1_regression_ce11_multifill_cfee_008_buffer() {
         .unwrap();
         let gross = sell_qty * exit_px;
 
-        for k in 1..=8usize {
+        for k in 1..=15usize {
             let cfee =
                 adversarial_multifill_cfee(sell_qty, exit_px, CRYPTO_TIER1_TAKER_FEE_RATE, k);
             let unrounded_net = gross - cfee - buy_qty * buy_px;
@@ -890,9 +892,9 @@ fn theorem1_regression_ce11_multifill_cfee_008_buffer() {
             );
         }
 
-        // Exact mathematical sharpness verification at k = 9 + Universal Non-Loss Gate check:
-        let cfee_k9 = adversarial_multifill_cfee(sell_qty, exit_px, CRYPTO_TIER1_TAKER_FEE_RATE, 9);
-        let (rounded_k9, _, _, _) = compute_net_trade_pnl(
+        // Exact mathematical sharpness verification at k = 16 + Universal Non-Loss Gate check:
+        let cfee_k16 = adversarial_multifill_cfee(sell_qty, exit_px, CRYPTO_TIER1_TAKER_FEE_RATE, 16);
+        let (rounded_k16, _, _, _) = compute_net_trade_pnl(
             buy_px,
             exit_px,
             buy_qty,
@@ -900,24 +902,148 @@ fn theorem1_regression_ce11_multifill_cfee_008_buffer() {
             true,
             CRYPTO_TIER1_TAKER_FEE_RATE,
             CRYPTO_TIER1_TAKER_FEE_RATE,
-            Some(cfee_k9),
+            Some(cfee_k16),
             false,
         );
-        // Even beyond the k=8 buffer envelope, classify_filled_exit_status NEVER emits Completed on <= 0!
-        if rounded_k9 <= Decimal::ZERO {
+        // Even beyond the k=15 buffer envelope, classify_filled_exit_status NEVER emits Completed on <= 0!
+        if rounded_k16 <= Decimal::ZERO {
             assert_eq!(
-                classify_filled_exit_status(false, rounded_k9),
+                classify_filled_exit_status(false, rounded_k16),
                 HuntStatus::LiquidatedManual
             );
         }
         println!(
-            "[CE-1.1 REGRESSION PROVEN] {} (exit=${}): ALL k=1..=8 adversarial fills strictly realize 2dp net_pnl >= $0.01 (k=9 sharpness net=${}, gated status={})",
+            "[CE-1.1 REGRESSION PROVEN] {} (exit=${}): ALL k=1..=15 adversarial fills strictly realize 2dp net_pnl >= $0.01 (k=16 sharpness net=${}, gated status={})",
             label,
             exit_px,
-            rounded_k9,
-            classify_filled_exit_status(false, rounded_k9)
+            rounded_k16,
+            classify_filled_exit_status(false, rounded_k16)
         );
     }
+}
+
+#[test]
+fn theorem1_kalman_exit_discount_preserves_zero_loss_and_k15() {
+    let mut rng = Rng64::new(0x11D1_5C00_7000_8899);
+    let discounts = [0.0010, 0.0015, 0.0050, 0.0100, 0.0500];
+    let mut verified_discounted_below_fair = 0usize;
+    let mut trials = 0usize;
+
+    for i in 0..10_000usize {
+        let price_f = match i % 4 {
+            0 => rng.range_f64(0.05, 0.9999),
+            1 => rng.range_f64(0.99, 1.05),
+            2 => rng.range_f64(50.0, 250.0),
+            _ => rng.log_uniform(10.0, 50_000.0),
+        };
+        let avg_buy_px = floor_to_tick(decimal_from_f64_clean(price_f).unwrap()).max(d("0.0001"));
+        let notional_f = match i % 3 {
+            0 => rng.range_f64(10.0, 25.0),
+            1 => rng.range_f64(500.0, 7500.0),
+            _ => rng.log_uniform(10.0, 45_000.0),
+        };
+        let buy_qty = floor_qty(
+            decimal_from_f64_clean(notional_f).unwrap() / avg_buy_px,
+            9,
+        );
+        if buy_qty <= Decimal::ZERO {
+            continue;
+        }
+        let buy_fee_rate = if i % 2 == 0 {
+            CRYPTO_TIER1_TAKER_FEE_RATE
+        } else {
+            CRYPTO_TIER1_MAKER_FEE_RATE
+        };
+        let sell_qty = floor_qty(buy_qty * (Decimal::ONE - buy_fee_rate), 9);
+        if sell_qty <= Decimal::ZERO || sell_qty >= buy_qty {
+            continue;
+        }
+
+        // Simulate realistic entry anomaly (0.70%..2.50% below Kalman fair) and sub-break-even fair
+        let margin_f = rng.range_f64(0.001, 0.025);
+        let raw_fair = avg_buy_px / decimal_from_f64_clean(1.0 - margin_f).unwrap();
+        let fair_px = ceil_to_tick(raw_fair);
+        let disc = discounts[i % discounts.len()];
+        let target_fair = discounted_fair_price(fair_px, disc);
+
+        let exit_px = compute_guaranteed_profitable_exit_price(
+            buy_qty,
+            avg_buy_px,
+            sell_qty,
+            target_fair,
+            CRYPTO_TIER1_TAKER_FEE_RATE,
+            MIN_NET_PROFIT_MARGIN,
+            CFEE_CEIL_BUFFER_USD,
+            true,
+        )
+        .expect("exit pricing with discount must succeed");
+
+        assert!(is_legal_sec_612_tick(exit_px));
+        assert!(exit_px > avg_buy_px);
+
+        // When discounted fair clears break-even, exit_px must actually take the faster discounted target (< fair_px)
+        let fair_ceil = ceil_to_tick(fair_px);
+        let disc_ceil = ceil_to_tick(target_fair);
+        if disc == 0.0015 && margin_f >= 0.015 && notional_f >= 1000.0 && disc_ceil < fair_ceil {
+            assert!(
+                exit_px <= disc_ceil && exit_px < fair_ceil,
+                "Expected C889 15 bps discount to lower exit_px ({}) below fair_ceil ({})",
+                exit_px,
+                fair_ceil
+            );
+            verified_discounted_below_fair += 1;
+        }
+
+        let cfee_k1 = ceil_usd_cents(sell_qty * exit_px * CRYPTO_TIER1_TAKER_FEE_RATE);
+        let (net_k1, _, _, _) = compute_net_trade_pnl(
+            avg_buy_px,
+            exit_px,
+            buy_qty,
+            sell_qty,
+            true,
+            buy_fee_rate,
+            CRYPTO_TIER1_TAKER_FEE_RATE,
+            Some(cfee_k1),
+            false,
+        );
+        assert!(
+            net_k1 >= d("0.15"),
+            "Theorem 1 violated under discount={}: k=1 net_pnl={} < $0.15",
+            disc,
+            net_k1
+        );
+
+        let cfee_k15 = adversarial_multifill_cfee(sell_qty, exit_px, CRYPTO_TIER1_TAKER_FEE_RATE, 15);
+        let (net_k15, _, _, _) = compute_net_trade_pnl(
+            avg_buy_px,
+            exit_px,
+            buy_qty,
+            sell_qty,
+            true,
+            buy_fee_rate,
+            CRYPTO_TIER1_TAKER_FEE_RATE,
+            Some(cfee_k15),
+            false,
+        );
+        assert!(
+            net_k15 >= d("0.01"),
+            "Theorem 1 k=15 violated under discount={}: net_pnl={} < $0.01",
+            disc,
+            net_k15
+        );
+        assert_eq!(classify_filled_exit_status(false, net_k15), HuntStatus::Completed);
+        trials += 1;
+    }
+
+    assert!(
+        verified_discounted_below_fair > 100,
+        "Expected >100 trials where C889 discount lowered exit below raw fair, got {}",
+        verified_discounted_below_fair
+    );
+    println!(
+        "[THEOREM 1 + EXIT DISCOUNT PROVEN] {} trials across discounts 0.1%..5.0% ({} strictly below raw fair) realized 0 losses (k=1 >= $0.15, k=15 >= $0.01)",
+        trials, verified_discounted_below_fair
+    );
 }
 
 #[tokio::test]
@@ -1923,6 +2049,126 @@ fn theorem3_regression_ce31_extreme_bad_tick_bounded_variance_and_shift() {
     println!(
         "[CE-3.1 REGRESSION PROVEN] BTC=$90,000 under single & 10x consecutive $1e-5 bad ticks: P_t>=0.75*p_prior>0, shift<=25% shock, state strictly valid (final x_hat={:.2}, P_t={:.6})",
         kf.state().x_hat, kf.state().p
+    );
+}
+
+#[test]
+fn theorem3_c889_q075e7_r48e6_steady_state_and_30000_ticks() {
+    let params = KalmanParams {
+        q_base: 7.5e-8,
+        r_base: 4.8e-6,
+        spread_weight: 2.0,
+        adapt_lambda: 0.20,
+    };
+
+    // 1. Exact closed-form steady-state gain K_inf = (-1 + sqrt(257)) / 128 (~0.1174312505)
+    //    for u = q_base / r_base = 1/64, half-life ~ 5.5488 ticks (2.7744 min at 30s cadence).
+    let expected_k_inf = (-1.0_f64 + 257.0_f64.sqrt()) / 128.0;
+    let expected_half_life = 2.0_f64.ln() / (-(1.0 - expected_k_inf).ln());
+    let mut kf_ss = AdaptiveKalmanFilter::new(params.clone(), 0.0070, 0.0250, None);
+    let m0 = 100.0_f64;
+    let tiny_half_spread = 1e-9;
+    for _ in 0..400 {
+        kf_ss.update(m0 - tiny_half_spread, m0 + tiny_half_spread);
+    }
+    let p_prior_ss = kf_ss.state().p + kf_ss.state().q;
+    let r_ss = params.r_base * m0 * m0 + params.spread_weight * tiny_half_spread * tiny_half_spread;
+    let observed_k_inf = p_prior_ss / (p_prior_ss + r_ss);
+    assert!(
+        (observed_k_inf - expected_k_inf).abs() < 1e-11,
+        "C889 steady-state K_inf mismatch: observed={}, expected={}",
+        observed_k_inf,
+        expected_k_inf
+    );
+    assert!((expected_k_inf - 0.11743140267094844).abs() < 1e-13);
+    assert!((expected_half_life - 5.548782).abs() < 1e-4);
+
+    // 2. 30,000 randomized + flash-crash ticks across 6 price regimes verifying Theorem 3 invariants
+    let mut rng = Rng64::new(0xC889_3333_4444_5555);
+    let mut total_ticks = 0usize;
+    let mut cb_triggers = 0usize;
+
+    for regime in 0..6 {
+        let mut kf = AdaptiveKalmanFilter::new(params.clone(), 0.0070, 0.0250, None);
+        let base_px = match regime {
+            0 => 0.005,
+            1 => 0.9999,
+            2 => 75.0,
+            3 => 500.0,
+            4 => 90_000.0,
+            _ => 10.0,
+        };
+        let mut mid = base_px;
+        let mut min_mid = f64::INFINITY;
+        let mut max_mid = f64::NEG_INFINITY;
+
+        for step in 0..5_000 {
+            let shock = if step > 10 && step % 97 == 0 {
+                -rng.range_f64(0.03, 0.40)
+            } else {
+                rng.range_f64(-0.015, 0.015)
+            };
+            mid = (mid * (1.0 + shock)).max(base_px * 0.1);
+            let rel_spread = rng.log_uniform(1e-5, 2e-2);
+            let half_s = 0.5 * mid * rel_spread;
+            let bid = mid - half_s;
+            let ask = mid + half_s;
+            let true_mid = 0.5 * (bid + ask);
+            min_mid = min_mid.min(true_mid);
+            max_mid = max_mid.max(true_mid);
+
+            let p_before = kf.state().p;
+            let q_before = kf.state().q;
+            let x_before = kf.state().x_hat;
+            let count_before = kf.state().sample_count;
+
+            let upd = kf.update(bid, ask);
+            let st = kf.state();
+
+            assert!(st.is_valid());
+            assert!(st.x_hat.is_finite() && st.x_hat > 0.0);
+            assert!(st.p.is_finite() && st.p > 0.0);
+            assert!(st.q.is_finite() && st.q > 0.0);
+            assert!(st.x_hat >= min_mid * (1.0 - 1e-12) && st.x_hat <= max_mid * (1.0 + 1e-12));
+
+            if count_before > 0 {
+                let p_prior = p_before + q_before;
+                if matches!(upd.signal, SignalType::CircuitBreakerHalt { .. }) {
+                    cb_triggers += 1;
+                    let ref_px = true_mid.max(x_before);
+                    let r_cb = (params.r_base * ref_px * ref_px
+                        + params.spread_weight * (0.5 * (ask - bid)).powi(2))
+                    .max(1e-18);
+                    let k_gated = (p_prior / (p_prior + 20.0 * r_cb)).clamp(0.0, 0.25);
+                    assert!(k_gated <= 0.25);
+                    assert!(st.p >= 0.75 * p_prior * (1.0 - 1e-12) && st.p > 0.0);
+                    assert!(st.x_hat >= 0.75 * x_before * (1.0 - 1e-12));
+                } else {
+                    let min_q = params.q_base * true_mid * true_mid;
+                    assert!(st.q >= min_q * (1.0 - 1e-15));
+                    assert!(st.p >= 0.01 * p_prior * (1.0 - 1e-12) && st.p > 0.0);
+                }
+            }
+            total_ticks += 1;
+        }
+    }
+
+    // 3. CE-3.1 extreme bad tick ($1e-5 on $90,000 BTC) under C889 Kalman params
+    let mut kf_ce31 = AdaptiveKalmanFilter::new(params, 0.0070, 0.0250, None);
+    for _ in 0..20 {
+        kf_ce31.update(89_999.0, 90_001.0);
+    }
+    let x_before = kf_ce31.state().x_hat;
+    let p_prior = kf_ce31.state().p + kf_ce31.state().q;
+    let u = kf_ce31.update(1e-5, 1.01e-5);
+    assert!(matches!(u.signal, SignalType::CircuitBreakerHalt { .. }));
+    assert!(kf_ce31.state().is_valid());
+    assert!(kf_ce31.state().p >= 0.75 * p_prior * (1.0 - 1e-12) && kf_ce31.state().p > 0.0);
+    assert!(kf_ce31.state().x_hat > 0.99 * x_before);
+
+    println!(
+        "[THEOREM 3 C889 PROVEN] {} ticks ({} CB events) + CE-3.1 passed; K_inf={:.12} ((-1+sqrt(257))/128), half-life={:.4} ticks",
+        total_ticks, cb_triggers, expected_k_inf, expected_half_life
     );
 }
 
@@ -4041,10 +4287,15 @@ fn theorem7_1_bounds_numerical_immunity_and_corrupted_state_30000_trials() {
         serde_json::from_str(include_str!("../params.json")).expect("valid params.json");
     AppConfig::validate_params(&prod_params).expect("params.json must validate");
     let rs = prod_params.regime_sizing.clone();
+    assert!((prod_params.min_margin - 0.0070).abs() < 1e-12);
+    assert!((prod_params.exit_fair_discount - 0.0015).abs() < 1e-12);
+    assert_eq!(prod_params.min_entry_spacing_seconds, 300);
+    assert_eq!(prod_params.stale_order_max_age_seconds, 43200);
     assert!((rs.min_notional_usd - 3000.0).abs() < 1e-12);
-    assert!((rs.max_notional_usd - 30000.0).abs() < 1e-12);
+    assert!((rs.max_notional_usd - 7500.0).abs() < 1e-12);
     assert!((rs.min_total_exposure_usd - 15000.0).abs() < 1e-12);
-    assert!((rs.max_total_exposure_usd - 90000.0).abs() < 1e-12);
+    assert!((rs.max_total_exposure_usd - 45000.0).abs() < 1e-12);
+    assert_eq!(rs.bear_stale_order_max_age_seconds, 21600);
 
     // 1. 30,000 adversarial & randomized ticks against production params
     let mut ctrl = RegimeNotionalController::new(rs.clone(), None);
@@ -4068,8 +4319,8 @@ fn theorem7_1_bounds_numerical_immunity_and_corrupted_state_30000_trials() {
         assert!(st.smoothed_cap_usd.is_finite());
         let h_cap = ctrl.current_hunt_cap_usd();
         let e_cap = ctrl.current_total_exposure_cap_usd();
-        assert!(h_cap >= d("3000") && h_cap <= d("30000"));
-        assert!(e_cap >= h_cap && e_cap >= d("15000") && e_cap <= d("90000"));
+        assert!(h_cap >= d("3000") && h_cap <= d("7500"));
+        assert!(e_cap >= h_cap && e_cap >= d("15000") && e_cap <= d("45000"));
     }
     assert!(
         (ctrl.state().return_var - 1e-12).abs() < 1e-13,
@@ -4115,12 +4366,12 @@ fn theorem7_1_bounds_numerical_immunity_and_corrupted_state_30000_trials() {
         assert!(
             st.smoothed_cap_usd.is_finite()
                 && st.smoothed_cap_usd >= 3000.0
-                && st.smoothed_cap_usd <= 30000.0
+                && st.smoothed_cap_usd <= 7500.0
         );
         let h_cap = ctrl.current_hunt_cap_usd();
         let e_cap = ctrl.current_total_exposure_cap_usd();
-        assert!(h_cap >= d("3000") && h_cap <= d("30000"));
-        assert!(e_cap >= h_cap && e_cap >= d("15000") && e_cap <= d("90000"));
+        assert!(h_cap >= d("3000") && h_cap <= d("7500"));
+        assert!(e_cap >= h_cap && e_cap >= d("15000") && e_cap <= d("45000"));
     }
 
     // 2. Corrupted / out-of-range deserialized RegimeNotionalState recovery in ::new
@@ -4164,9 +4415,9 @@ fn theorem7_1_bounds_numerical_immunity_and_corrupted_state_30000_trials() {
     ];
     for bad_state in corrupted_cases {
         let mut c = RegimeNotionalController::new(rs.clone(), Some(bad_state));
-        assert!(c.current_hunt_cap_usd() >= d("3000") && c.current_hunt_cap_usd() <= d("30000"));
+        assert!(c.current_hunt_cap_usd() >= d("3000") && c.current_hunt_cap_usd() <= d("7500"));
         assert!(c.current_total_exposure_cap_usd() >= c.current_hunt_cap_usd());
-        assert!(c.current_total_exposure_cap_usd() <= d("90000"));
+        assert!(c.current_total_exposure_cap_usd() <= d("45000"));
         c.update(100.0);
         let st = c.state();
         assert!(st.ema_fast.is_finite() && st.ema_fast > 0.0);
@@ -4311,7 +4562,7 @@ async fn theorem7_2_asymmetric_dynamics_closed_form_and_stale_cooldown() {
 
     // 2. Closed-form exponential convergence verification: C_k = C_target - (C_target - C_0)(1 - alpha)^k
     //    When z_reg is saturated at +20.0 (strong bull trend), sig = 1/(1+exp(-2*(20-0.25))) = 1.0
-    //    to IEEE-754 double precision (exp(-39.5) < 1e-17), so target_usd == 30_000.0 constant!
+    //    to IEEE-754 double precision (exp(-39.5) < 1e-17), so target_usd == rs.max_notional_usd constant!
     let mut ramp_ctrl = RegimeNotionalController::new(
         rs.clone(),
         Some(RegimeNotionalState {
@@ -4324,8 +4575,8 @@ async fn theorem7_2_asymmetric_dynamics_closed_form_and_stale_cooldown() {
             stale_cooldown_remaining: 0,
         }),
     );
-    let c0 = 3000.0_f64;
-    let c_target = 30000.0_f64;
+    let c0 = rs.min_notional_usd;
+    let c_target = rs.max_notional_usd;
     let alpha = rs.ramp_up_alpha; // 0.01
     for k in 1..=300usize {
         ramp_ctrl.update(200.0);
@@ -4365,7 +4616,7 @@ async fn theorem7_2_asymmetric_dynamics_closed_form_and_stale_cooldown() {
         let rv = rng.log_uniform(1e-12, 1e-2);
         let next_m = rng.range_f64(40.0, 140.0);
 
-        // Controller starting at max cap (30,000) computes exact 1-step target_usd whenever target_usd <= 30,000
+        // Controller starting at max cap computes exact 1-step target_usd whenever target_usd <= max_notional_usd
         let mut c_target_probe = RegimeNotionalController::new(
             rs.clone(),
             Some(RegimeNotionalState {
@@ -4373,7 +4624,7 @@ async fn theorem7_2_asymmetric_dynamics_closed_form_and_stale_cooldown() {
                 ema_slow: ema_s,
                 last_mid: last_m,
                 return_var: rv,
-                smoothed_cap_usd: 30_000.0,
+                smoothed_cap_usd: c_target,
                 sample_count: 1000,
                 stale_cooldown_remaining: 0,
             }),
@@ -4382,7 +4633,7 @@ async fn theorem7_2_asymmetric_dynamics_closed_form_and_stale_cooldown() {
         let target_usd = c_target_probe.state().smoothed_cap_usd;
 
         // Any controller with smoothed_cap_usd >= target_usd MUST snap directly to target_usd in 1 cycle
-        let higher_cap = rng.range_f64(target_usd, 30_000.0);
+        let higher_cap = rng.range_f64(target_usd, c_target);
         let mut c = RegimeNotionalController::new(
             rs.clone(),
             Some(RegimeNotionalState {
@@ -4531,7 +4782,7 @@ async fn theorem7_2_asymmetric_dynamics_closed_form_and_stale_cooldown() {
             ema_slow: 100.0,
             last_mid: 150.0,
             return_var: 1e-6,
-            smoothed_cap_usd: 30_000.0,
+            smoothed_cap_usd: c_target,
             sample_count: 1000,
             stale_cooldown_remaining: 0,
         })
@@ -4543,7 +4794,7 @@ async fn theorem7_2_asymmetric_dynamics_closed_form_and_stale_cooldown() {
         broker,
         EngineTiming::fast_for_tests(),
     );
-    assert_eq!(engine.regime_ctrl().current_hunt_cap_usd(), d("30000"));
+    assert_eq!(engine.regime_ctrl().current_hunt_cap_usd(), d("7500"));
     assert_eq!(
         engine
             .trades_history()
@@ -5207,5 +5458,165 @@ async fn theorem7_4_zero_regression_on_theorems_1_to_6() {
         "[THEOREM 7.4 ZERO REGRESSION PROVEN] 40 randomized execute_hunt_with_notional_cap end-to-end runs preserved Theorems 1-6 (strict >=$0.01 net PnL under 0.25% taker + 5-fill CFEE)"
     );
 }
+
+#[tokio::test]
+async fn theorem5_and_7_bull_to_bear_6h_reversal_and_exit_discount_invariant() {
+    // Formal end-to-end invariant against production C889 params.json:
+    // 1. A hunt opened during a bullish regime (ema_fast > ema_slow) sets its limit exit price
+    //    using `exit_fair_discount = 0.0015` while strictly preserving Theorem 1 (net_pnl >= $0.15 k=1, >= $0.01 k=15).
+    // 2. At +7h (25,200s: > 6h bear limit 21,600s, < 12h normal limit 43,200s) while still bullish,
+    //    the hunt remains OpenExitPending (NOT liquidated).
+    // 3. Even if the sell order's `chk_sell.created_at` was re-raised only 5 minutes ago, the very first
+    //    cycle where `ema_fast < ema_slow` drops `effective_stale_order_max_age_seconds` to 21,600s
+    //    and IMMEDIATELY cancels and market-liquidates the hunt to `LiquidatedStale`, clamping
+    //    `RegimeNotionalController` to $3,000 cooldown with 0 broker drift.
+    let tmp = tempdir().unwrap();
+    let mut prod_params: StrategyParams =
+        serde_json::from_str(include_str!("../params.json")).expect("valid params.json");
+    AppConfig::validate_params(&prod_params).expect("params.json must validate");
+    // Use short EMA cycles for deterministic bull->bear flip in unit-time test while keeping C889 stale/discount/spacing values!
+    prod_params.regime_sizing.ema_fast_cycles = 4;
+    prod_params.regime_sizing.ema_slow_cycles = 20;
+    prod_params.regime_sizing.vol_cycles = 4;
+    prod_params.regime_sizing.ramp_up_alpha = 0.5;
+
+    let base_ts = DateTime::parse_from_rfc3339("2026-11-25T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let broker = T7MockBroker::new(T7BrokerState::new(d("1000000"), d("100.00"), d("100.02")));
+    broker.st.lock().unwrap().market_fill_price = d("92.00");
+
+    let mut engine = TradingEngine::with_client_and_timing(
+        prod_params.clone(),
+        tmp.path(),
+        broker.clone(),
+        EngineTiming::fast_for_tests(),
+    );
+
+    // Phase 1: Establish bullish regime (ema_fast > ema_slow)
+    let mut step = 0i64;
+    let mut next_ts = || {
+        step += 1;
+        base_ts + ChronoDuration::seconds(30 * step)
+    };
+    for i in 0..25 {
+        let px = d("95.00") + Decimal::new(i * 25, 2);
+        broker.push_quote(px, px + d("0.02"), 1);
+        engine.step_cycle_at(next_ts(), None).await.unwrap();
+    }
+    assert!(!engine.regime_ctrl().is_bearish());
+    assert_eq!(
+        engine
+            .regime_ctrl()
+            .effective_stale_order_max_age_seconds(prod_params.stale_order_max_age_seconds),
+        43200
+    );
+
+    // Phase 2: Trigger ~1.5% anomaly in bullish regime -> opens hunt with 15 bps exit discount
+    let x_hat_before_dip = engine.filter().state().x_hat;
+    let dip_bid = floor_qty(
+        Decimal::from_f64_retain(x_hat_before_dip * 0.985).unwrap(),
+        2,
+    );
+    broker.push_quote(dip_bid, dip_bid + d("0.02"), 2);
+    let entry_ts = next_ts();
+    let snap_entry = engine.step_cycle_at(entry_ts, None).await.unwrap();
+    assert_eq!(snap_entry.active_hunts_count, 1);
+    let hunt = engine.trades_history()[0].clone();
+    let sell_oid = hunt.sell_order_id.clone().unwrap();
+    let exit_px = hunt.sell_price.unwrap();
+    let raw_fair_dec = decimal_from_f64_clean(snap_entry.fair_price).unwrap();
+    let expected_disc_exit = compute_guaranteed_profitable_exit_price(
+        hunt.buy_qty,
+        hunt.buy_price,
+        hunt.qty,
+        discounted_fair_price(raw_fair_dec, prod_params.exit_fair_discount),
+        CRYPTO_TIER1_TAKER_FEE_RATE,
+        MIN_NET_PROFIT_MARGIN,
+        CFEE_CEIL_BUFFER_USD,
+        true,
+    )
+    .unwrap();
+    assert_eq!(exit_px, expected_disc_exit);
+    assert!(
+        exit_px < ceil_to_tick(raw_fair_dec),
+        "C889 15 bps discount must lower exit_px ({}) below raw fair ({})",
+        exit_px,
+        ceil_to_tick(raw_fair_dec)
+    );
+    // Theorem 1 check on the placed exit price (k=15 under worst-case 0.25% taker CFEE)
+    let cfee_k15 = adversarial_multifill_cfee(hunt.qty, exit_px, CRYPTO_TIER1_TAKER_FEE_RATE, 15);
+    let (net_k15, _, _, _) = compute_net_trade_pnl(
+        hunt.buy_price,
+        exit_px,
+        hunt.buy_qty,
+        hunt.qty,
+        true,
+        CRYPTO_TIER1_MAKER_FEE_RATE,
+        CRYPTO_TIER1_TAKER_FEE_RATE,
+        Some(cfee_k15),
+        false,
+    );
+    assert!(net_k15 >= d("0.01"), "Theorem 1 k=15 violated: {}", net_k15);
+
+    // Phase 3: Advance +7h (25,200s: > 6h bear limit, < 12h bull limit) while STILL bullish
+    // Also inject a recent `chk_sell.created_at` (5 min ago) to verify clock anchor stays on `hunt.buy_timestamp`!
+    let t_7h = base_ts + ChronoDuration::hours(7) + ChronoDuration::minutes(5);
+    {
+        let mut st = broker.st.lock().unwrap();
+        if let Some(ord) = st.orders.get_mut(&sell_oid) {
+            ord.created_at = Some((t_7h - ChronoDuration::minutes(5)).to_rfc3339());
+        }
+    }
+    let bull_hold_px = floor_qty(Decimal::from_f64_retain(x_hat_before_dip + 1.0).unwrap(), 2);
+    broker.push_quote(bull_hold_px, bull_hold_px + d("0.02"), 1);
+    let snap_bull_7h = engine.step_cycle_at(t_7h, None).await.unwrap();
+    assert!(!engine.regime_ctrl().is_bearish());
+    assert_eq!(
+        snap_bull_7h.active_hunts_count, 1,
+        "Hunt at 7h must stay open while regime remains bullish (< 12h)"
+    );
+    assert_eq!(engine.trades_history()[0].status, HuntStatus::OpenExitPending);
+
+    // Phase 4: Market shifts bearish (ema_fast < ema_slow) -> immediate cancellation & market liquidation!
+    let mut t_flip = t_7h;
+    let mut liquidated_on_first_bear_cycle = false;
+    for _ in 0..20 {
+        t_flip += ChronoDuration::seconds(30);
+        broker.push_quote(d("92.00"), d("92.02"), 1);
+        let snap = engine.step_cycle_at(t_flip, None).await.unwrap();
+        if engine.regime_ctrl().is_bearish() {
+            assert_eq!(
+                engine
+                    .regime_ctrl()
+                    .effective_stale_order_max_age_seconds(prod_params.stale_order_max_age_seconds),
+                21600
+            );
+            assert_eq!(
+                snap.active_hunts_count, 0,
+                "First bearish cycle past 6h MUST immediately liquidate bull-originated hunt"
+            );
+            assert_eq!(engine.trades_history()[0].status, HuntStatus::LiquidatedStale);
+            assert_eq!(engine.regime_ctrl().current_hunt_cap_usd(), d("3000"));
+            assert_eq!(
+                engine.regime_ctrl().state().stale_cooldown_remaining,
+                prod_params.regime_sizing.stale_cooldown_cycles
+            );
+            assert!(snap.broker.reconciliation.is_synced);
+            assert_eq!(snap.broker.reconciliation.broker_qty, 0.0);
+            liquidated_on_first_bear_cycle = true;
+            break;
+        }
+    }
+    assert!(
+        liquidated_on_first_bear_cycle,
+        "Market drop must cross ema_fast < ema_slow and trigger immediate 6h bear liquidation"
+    );
+    println!(
+        "[THEOREM 5 & 7 C889 BULL->BEAR 6H REVERSAL PROVEN] exit_px=${} (< raw fair), held 7h in bull, liquidated on 1st bearish cycle despite 5m-old sell order",
+        exit_px
+    );
+}
+
 
 

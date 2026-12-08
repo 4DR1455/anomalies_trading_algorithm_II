@@ -5,8 +5,8 @@ use crate::alpaca::{AlpacaApi, AlpacaClient, PortfolioHistory};
 use crate::config::{AppConfig, StrategyParams};
 use crate::engine::hunt::{execute_hunt_with_notional_cap, HuntTiming};
 use crate::engine::reconciliation::{
-    build_broker_telemetry, calibrate_fee_tracker_from_sell, reconcile_and_maintain_positions,
-    ReconciliationTiming,
+    build_broker_telemetry, calibrate_fee_tracker_from_sell, parse_iso_timestamp,
+    reconcile_and_maintain_positions, ReconciliationTiming,
 };
 use crate::metrics::{
     compute_performance_metrics, compute_portfolio_history_metrics, PerformanceMetrics,
@@ -588,51 +588,70 @@ impl<C: AlpacaApi> TradingEngine<C> {
                     market_mid
                 );
 
-                match execute_hunt_with_notional_cap(
-                    &self.client,
-                    &self.params,
-                    *fair_price,
-                    &mut self.trades_history,
-                    &mut self.fee_tracker,
-                    Some(&self.store),
-                    now_dt,
-                    self.timing.hunt,
-                    shutdown_flag,
-                    hunt_cap_usd,
-                    remaining_exposure_usd,
-                )
-                .await
-                {
-                    Ok(Some(_created)) => {
-                        self.trades_history =
-                            trim_hunts_preserving_active(&self.trades_history, MAX_TERMINAL_HUNTS);
-                        if let Err(e) = self
-                            .store
-                            .save_hunts(&self.trades_history, MAX_TERMINAL_HUNTS)
-                        {
-                            error!("Failed to persist hunts_history.json after hunt: {}", e);
-                        }
+                let spacing_blocked_secs = if self.params.min_entry_spacing_seconds > 0 {
+                    last_bot_buy_fill_time(&self.trades_history).and_then(|last_fill_dt| {
+                        let elapsed = (now_dt - last_fill_dt).num_seconds();
+                        let min_spacing = self.params.min_entry_spacing_seconds as i64;
+                        (elapsed < min_spacing).then_some((elapsed, min_spacing - elapsed))
+                    })
+                } else {
+                    None
+                };
 
-                        // Refresh broker telemetry so snapshot reflects newly placed exit immediately
-                        let acc_post = self.client.get_account().await.ok();
-                        let pos_post = self.client.get_position(&symbol).await.ok().flatten();
-                        let open_post = self
-                            .client
-                            .get_open_orders(Some(&symbol))
-                            .await
-                            .unwrap_or_default();
-                        if acc_post.is_some() || pos_post.is_some() {
-                            broker_telemetry = build_broker_telemetry(
-                                acc_post.as_ref(),
-                                pos_post.as_ref(),
-                                &open_post,
+                if let Some((elapsed, remaining)) = spacing_blocked_secs {
+                    info!(
+                        "[ENTRY SPACING] Skipping new hunt on {}: last filled buy was {}s ago (< min_entry_spacing_seconds={}s; {}s remaining)",
+                        symbol, elapsed, self.params.min_entry_spacing_seconds, remaining
+                    );
+                } else {
+                    match execute_hunt_with_notional_cap(
+                        &self.client,
+                        &self.params,
+                        *fair_price,
+                        &mut self.trades_history,
+                        &mut self.fee_tracker,
+                        Some(&self.store),
+                        now_dt,
+                        self.timing.hunt,
+                        shutdown_flag,
+                        hunt_cap_usd,
+                        remaining_exposure_usd,
+                    )
+                    .await
+                    {
+                        Ok(Some(_created)) => {
+                            self.trades_history = trim_hunts_preserving_active(
                                 &self.trades_history,
+                                MAX_TERMINAL_HUNTS,
                             );
+                            if let Err(e) = self
+                                .store
+                                .save_hunts(&self.trades_history, MAX_TERMINAL_HUNTS)
+                            {
+                                error!("Failed to persist hunts_history.json after hunt: {}", e);
+                            }
+
+                            // Refresh broker telemetry so snapshot reflects newly placed exit immediately
+                            let acc_post = self.client.get_account().await.ok();
+                            let pos_post = self.client.get_position(&symbol).await.ok().flatten();
+                            let open_post = self
+                                .client
+                                .get_open_orders(Some(&symbol))
+                                .await
+                                .unwrap_or_default();
+                            if acc_post.is_some() || pos_post.is_some() {
+                                broker_telemetry = build_broker_telemetry(
+                                    acc_post.as_ref(),
+                                    pos_post.as_ref(),
+                                    &open_post,
+                                    &self.trades_history,
+                                );
+                            }
                         }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        error!("Error during Market Hunt execution: {}", e);
+                        Ok(None) => {}
+                        Err(e) => {
+                            error!("Error during Market Hunt execution: {}", e);
+                        }
                     }
                 }
             }
@@ -686,3 +705,15 @@ impl<C: AlpacaApi> TradingEngine<C> {
         Ok(snapshot)
     }
 }
+
+/// Returns the latest `buy_timestamp` among bot-originated filled hunts
+/// (`!adopted_from_broker && !recovered_orphan`). Unfilled/rejected/timed-out buy attempts
+/// never create a `TradeRecord` and therefore never trigger entry spacing cooldowns.
+pub fn last_bot_buy_fill_time(trades_history: &[TradeRecord]) -> Option<DateTime<Utc>> {
+    trades_history
+        .iter()
+        .filter(|h| !h.adopted_from_broker && !h.recovered_orphan)
+        .filter_map(|h| parse_iso_timestamp(Some(&h.buy_timestamp)))
+        .max()
+}
+

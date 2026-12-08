@@ -11,8 +11,8 @@ pub const CRYPTO_TIER1_TAKER_FEE_RATE: Decimal = Decimal::from_parts(25, 0, 0, f
 /// Minimum required net profit margin on normal crypto exit limit sells (3 bps = 0.0003).
 pub const MIN_NET_PROFIT_MARGIN: Decimal = Decimal::from_parts(3, 0, 0, false, 4);
 /// Explicit USD safety buffer covering Alpaca's cent-ceiling (`CFEE`) rounding across multi-fill
-/// splits on sell orders ($0.08 covers up to k=7-8 adversarial fills even on $10 minimum orders).
-pub const CFEE_CEIL_BUFFER_USD: Decimal = Decimal::from_parts(8, 0, 0, false, 2);
+/// splits on sell orders ($0.15 covers up to k=15 adversarial fills even on $10 minimum orders).
+pub const CFEE_CEIL_BUFFER_USD: Decimal = Decimal::from_parts(15, 0, 0, false, 2);
 /// Minimum non-dust crypto quantity fallback (0.001 units) used only when no reference price exists.
 pub const CRYPTO_DUST_QTY: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
 /// Minimum notional value required to place protective exit orders ($1.00).
@@ -195,6 +195,27 @@ pub fn calculate_hidden_mm_buy_price(bid: Decimal, ask: Decimal) -> Option<Decim
         None
     } else {
         Some(buy_price)
+    }
+}
+
+/// Applies `exit_fair_discount` (e.g. `0.0015` = 15 bps) to Kalman `fair_price`:
+/// returns `fair_price * (1 - exit_fair_discount)` when `fair_price > 0` and
+/// `0.0 < exit_fair_discount < 1.0`, otherwise `fair_price` (or `0` when non-positive).
+pub fn discounted_fair_price(fair_price: Decimal, exit_fair_discount: f64) -> Decimal {
+    if fair_price <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    if !exit_fair_discount.is_finite() || exit_fair_discount <= 0.0 {
+        return fair_price;
+    }
+    if exit_fair_discount >= 1.0 {
+        return Decimal::ZERO;
+    }
+    match decimal_from_f64_clean(exit_fair_discount) {
+        Some(disc) if disc > Decimal::ZERO && disc < Decimal::ONE => {
+            fair_price * (Decimal::ONE - disc)
+        }
+        _ => fair_price,
     }
 }
 
@@ -840,7 +861,7 @@ mod tests {
 
     #[test]
     fn test_ce11_multifill_cfee_buffer_and_stock_sub_dollar_rounding() {
-        // CE-1.1: $12 tight trade covers up to k=7 adversarial fills with 2dp net_pnl >= $0.01
+        // CE-1.1: $12 tight trade covers up to k=15 adversarial fills with 2dp net_pnl >= $0.01
         let buy_qty = d("0.16667");
         let buy_px = d("72.00");
         let sell_qty = floor_qty(buy_qty * (Decimal::ONE - CRYPTO_TIER1_TAKER_FEE_RATE), 9);
@@ -857,7 +878,7 @@ mod tests {
         .unwrap();
         let gross = sell_qty * exit_px;
         let base_cfee = ceil_usd_cents(gross * CRYPTO_TIER1_TAKER_FEE_RATE);
-        for k in 1..=7usize {
+        for k in 1..=15usize {
             let worst_cfee = base_cfee + Decimal::new((k - 1) as i64, 2);
             let (net, _, _, _) = compute_net_trade_pnl(
                 buy_px,
@@ -967,5 +988,60 @@ mod tests {
             false,
         );
         assert!(hi_net >= d("0.01"), "hi_net={} must stay >= $0.01", hi_net);
+    }
+
+    #[test]
+    fn test_discounted_fair_price_and_theorem1_floor() {
+        assert_eq!(discounted_fair_price(d("100.00"), 0.0), d("100.00"));
+        assert_eq!(discounted_fair_price(d("100.00"), 0.0015), d("99.85"));
+        assert_eq!(discounted_fair_price(d("100.00"), f64::NAN), d("100.00"));
+        assert_eq!(discounted_fair_price(d("100.00"), -0.01), d("100.00"));
+        assert_eq!(discounted_fair_price(d("100.00"), 1.0), Decimal::ZERO);
+        assert_eq!(discounted_fair_price(Decimal::ZERO, 0.0015), Decimal::ZERO);
+
+        // With 15 bps discount on $100.00 fair price after buying @ $99.20 -> exits at $99.85 (< $100.00)
+        let buy_qty = d("50");
+        let buy_px = d("99.20");
+        let sell_qty = floor_qty(buy_qty * (Decimal::ONE - CRYPTO_TIER1_MAKER_FEE_RATE), 9);
+        let disc_fair = discounted_fair_price(d("100.00"), 0.0015);
+        let exit_px = compute_guaranteed_profitable_exit_price(
+            buy_qty,
+            buy_px,
+            sell_qty,
+            disc_fair,
+            CRYPTO_TIER1_TAKER_FEE_RATE,
+            MIN_NET_PROFIT_MARGIN,
+            CFEE_CEIL_BUFFER_USD,
+            true,
+        )
+        .unwrap();
+        assert_eq!(exit_px, d("99.85"));
+
+        // With aggressive 5% discount pulling target BELOW break-even -> Theorem 1 floor still guarantees net_pnl >= $0.01!
+        let deep_disc = discounted_fair_price(d("100.00"), 0.05);
+        let floored_exit = compute_guaranteed_profitable_exit_price(
+            buy_qty,
+            buy_px,
+            sell_qty,
+            deep_disc,
+            CRYPTO_TIER1_TAKER_FEE_RATE,
+            MIN_NET_PROFIT_MARGIN,
+            CFEE_CEIL_BUFFER_USD,
+            true,
+        )
+        .unwrap();
+        assert!(floored_exit > buy_px);
+        let (net_pnl, _, _, _) = compute_net_trade_pnl(
+            buy_px,
+            floored_exit,
+            buy_qty,
+            sell_qty,
+            true,
+            CRYPTO_TIER1_MAKER_FEE_RATE,
+            CRYPTO_TIER1_TAKER_FEE_RATE,
+            None,
+            false,
+        );
+        assert!(net_pnl >= d("0.01"), "floored_exit={} net_pnl={}", floored_exit, net_pnl);
     }
 }

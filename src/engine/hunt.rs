@@ -8,9 +8,9 @@ use crate::engine::reconciliation::{
 use crate::model::{
     calculate_dynamic_portfolio_shares, calculate_hidden_mm_buy_price,
     calculate_notional_capped_shares, compute_guaranteed_profitable_exit_price,
-    compute_net_trade_pnl, decimal_from_f64_clean, decimal_to_f64, floor_qty, format_order_qty,
-    format_tick_price, FeeTracker, CFEE_CEIL_BUFFER_USD, MIN_NET_PROFIT_MARGIN,
-    MIN_ORDER_NOTIONAL_USD,
+    compute_net_trade_pnl, decimal_from_f64_clean, decimal_to_f64, discounted_fair_price,
+    floor_qty, format_order_qty, format_tick_price, FeeTracker, CFEE_CEIL_BUFFER_USD,
+    MIN_NET_PROFIT_MARGIN, MIN_ORDER_NOTIONAL_USD,
 };
 use crate::state::{HuntStatus, StateStore, TradeRecord};
 use chrono::{DateTime, Utc};
@@ -159,6 +159,20 @@ async fn execute_hunt_inner<C: AlpacaApi>(
     else {
         return Ok(None);
     };
+
+    if params.min_entry_spacing_seconds > 0 {
+        if let Some(last_fill_dt) = crate::engine::last_bot_buy_fill_time(trades_history) {
+            let elapsed = (now_dt - last_fill_dt).num_seconds();
+            let min_spacing = params.min_entry_spacing_seconds as i64;
+            if elapsed < min_spacing {
+                info!(
+                    "[ENTRY SPACING] Skipping hunt on {}: last filled buy was {}s ago (< min_entry_spacing_seconds={}s)",
+                    params.symbol, elapsed, params.min_entry_spacing_seconds
+                );
+                return Ok(None);
+            }
+        }
+    }
 
     if let HuntSizingMode::FixedNotionalCap {
         hunt_cap_usd,
@@ -437,11 +451,13 @@ async fn execute_hunt_inner<C: AlpacaApi>(
     };
 
     // 9. Compute mathematically guaranteed net-profitable exit price clearing worst-case fees
+    //    (targeting Kalman fair_price discounted by exit_fair_discount while preserving Theorem 1 floor)
+    let target_fair_price = discounted_fair_price(fair_price, params.exit_fair_discount);
     let exit_price = compute_guaranteed_profitable_exit_price(
         filled_qty,
         avg_buy_price,
         target_sell_qty,
-        fair_price,
+        target_fair_price,
         fee_tracker.worst_sell_fee_rate(),
         MIN_NET_PROFIT_MARGIN,
         CFEE_CEIL_BUFFER_USD,
@@ -450,14 +466,15 @@ async fn execute_hunt_inner<C: AlpacaApi>(
     .map_err(|e| format!("Failed to compute guaranteed profitable exit price: {}", e))?;
 
     info!(
-        "[FILLED] Bought {} {} @ ${} | Net sellable: {} (live_avail={}) -> Guaranteed Exit SELL @ ${} (fair=${})",
+        "[FILLED] Bought {} {} @ ${} | Net sellable: {} (live_avail={}) -> Guaranteed Exit SELL @ ${} (fair=${}, target_fair=${})",
         format_order_qty(filled_qty, is_crypto),
         symbol,
         format_tick_price(avg_buy_price),
         format_order_qty(target_sell_qty, is_crypto),
         format_order_qty(live_avail, is_crypto),
         format_tick_price(exit_price),
-        format_tick_price(fair_price)
+        format_tick_price(fair_price),
+        format_tick_price(target_fair_price)
     );
 
     // 10. CRITICAL: Persist `ExitSubmitPending` atomically BEFORE calling `submit_exit_sell_with_retry`
@@ -508,7 +525,7 @@ async fn execute_hunt_inner<C: AlpacaApi>(
                 filled_qty,
                 avg_buy_price,
                 adj_qty,
-                fair_price,
+                target_fair_price,
                 Some(exit_price),
                 fee_tracker,
                 is_crypto,
