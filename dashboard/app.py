@@ -258,16 +258,19 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
 
     if telemetry.get("circuit_breaker_active", False) or (max_margin > 0.0 and underval_margin > max_margin):
         price_state_class = "price-state-cb"
-        price_state_label = "Circuit Breaker"
+        price_state_label = "Too volatile"
     elif min_margin > 0.0 and underval_margin >= min_margin:
         price_state_class = "price-state-anomaly"
         price_state_label = "Anomaly"
-    elif underval_margin > 0.0:
-        price_state_class = "price-state-cheap"
-        price_state_label = "Cheap"
     else:
         price_state_class = "price-state-expensive"
-        price_state_label = "Expensive"
+        price_state_label = ""
+
+    price_state_tag_html = (
+        f'<span class="price-state-tag {price_state_class}">{price_state_label}</span>'
+        if price_state_label
+        else ""
+    )
 
     is_alpaca_history = metrics.get("source") == "alpaca_portfolio_history"
     start_date_esc = html.escape(str(metrics.get("start_date") or "2026-02-10"))
@@ -346,7 +349,7 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
             <div class="card card-asset-price p-3 h-100">
                 <div class="metric-title d-flex justify-content-between align-items-center">
                     <span>Current Price</span>
-                    <span class="price-state-tag {price_state_class}">{price_state_label}</span>
+                    {price_state_tag_html}
                 </div>
                 <div class="metric-value {price_state_class}">${market_mid:.2f}</div>
                 <small class="text-secondary">Bid: ${best_bid:.2f} &bull; Ask: ${best_ask:.2f}</small>
