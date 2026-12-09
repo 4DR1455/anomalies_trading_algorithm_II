@@ -256,6 +256,19 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
     max_margin = float(telemetry.get("max_margin") or 0.0)
     active_hunts = int(telemetry.get("active_hunts_count") or len(active_list))
 
+    if telemetry.get("circuit_breaker_active", False) or (max_margin > 0.0 and underval_margin > max_margin):
+        price_state_color = "#ef4444"
+        price_state_label = "Circuit Breaker"
+    elif min_margin > 0.0 and underval_margin >= min_margin:
+        price_state_color = "#10b981"
+        price_state_label = "Anomaly"
+    elif underval_margin > 0.0:
+        price_state_color = "#38bdf8"
+        price_state_label = "Cheap"
+    else:
+        price_state_color = "#f97316"
+        price_state_label = "Expensive"
+
     is_alpaca_history = metrics.get("source") == "alpaca_portfolio_history"
     start_date_esc = html.escape(str(metrics.get("start_date") or "2026-02-10"))
     total_pnl = float(metrics.get("total_pnl", 0.0))
@@ -330,9 +343,12 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
     <!-- Live Alpaca Broker Portfolio, Live Price & Share Reconciliation Row -->
     <div class="row row-cols-1 row-cols-sm-2 row-cols-xl-5 g-3 mb-4">
         <div class="col">
-            <div class="card p-3 h-100">
-                <div class="metric-title">Current Price ({symbol_esc} Mid)</div>
-                <div class="metric-value text-white">${market_mid:.2f}</div>
+            <div class="card p-3 h-100" style="border: 1.5px dashed #f59e0b;">
+                <div class="metric-title d-flex justify-content-between align-items-center">
+                    <span>Current Price ({symbol_esc} Mid)</span>
+                    <span class="fw-semibold" style="color: {price_state_color}; font-size: 0.72rem;">{price_state_label}</span>
+                </div>
+                <div class="metric-value" style="color: {price_state_color};">${market_mid:.2f}</div>
                 <small class="text-secondary">Bid: ${best_bid:.2f} &bull; Ask: ${best_ask:.2f}</small>
             </div>
         </div>
