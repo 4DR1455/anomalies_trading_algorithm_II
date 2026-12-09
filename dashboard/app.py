@@ -240,9 +240,12 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
     if "/" in symbol_raw:
         alpaca_slug = html.escape(symbol_raw.replace("/", ""), quote=True)
         alpaca_asset_url = f"https://app.alpaca.markets/crypto/{alpaca_slug}"
+        gfin_slug = html.escape(symbol_raw.replace("/", "-"), quote=True)
+        google_finance_url = f"https://www.google.com/finance/quote/{gfin_slug}"
     else:
         alpaca_slug = html.escape(symbol_raw, quote=True)
         alpaca_asset_url = f"https://app.alpaca.markets/trade/{alpaca_slug}"
+        google_finance_url = f"https://www.google.com/finance/quote/{alpaca_slug}"
     snap_esc = html.escape(str(telemetry.get("timestamp", ""))[:19].replace("T", " "))
     best_bid = float(telemetry.get("best_bid") or 0.0)
     best_ask = float(telemetry.get("best_ask") or 0.0)
@@ -309,7 +312,8 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
                 <span>GitHub</span>
             </a>
             <div class="text-end">
-                <a href="{alpaca_asset_url}" target="_blank" rel="noopener noreferrer" class="badge bg-primary px-3 py-2 text-decoration-none" title="Open {symbol_esc} on Alpaca Markets">Symbol: {symbol_esc} &#8599;</a>
+                <a href="{google_finance_url}" target="_blank" rel="noopener noreferrer" class="badge bg-primary px-3 py-2 text-decoration-none" title="Open {symbol_esc} on Google Finance">Symbol: {symbol_esc} &#8599;</a>
+                <a href="{alpaca_asset_url}" target="_blank" rel="noopener noreferrer" class="badge bg-secondary px-2 py-2 text-decoration-none" title="Open {symbol_esc} on Alpaca Markets (login required)">Alpaca &#8599;</a>
                 {sync_badge_html}
                 <div class="small text-secondary mt-1">Snapshot: {snap_esc} UTC</div>
             </div>
@@ -323,31 +327,38 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
     {circuit_breaker_html}
     {reconciliation_alert_html}
 
-    <!-- Live Alpaca Broker Portfolio & Share Reconciliation Row -->
-    <div class="row g-3 mb-4">
-        <div class="col-md-3 col-sm-6">
-            <div class="card p-3">
+    <!-- Live Alpaca Broker Portfolio, Live Price & Share Reconciliation Row -->
+    <div class="row row-cols-1 row-cols-sm-2 row-cols-xl-5 g-3 mb-4">
+        <div class="col">
+            <div class="card p-3 h-100">
+                <div class="metric-title">Current Price ({symbol_esc} Mid)</div>
+                <div class="metric-value text-white">${market_mid:.2f}</div>
+                <small class="text-secondary">Bid: ${best_bid:.2f} &bull; Ask: ${best_ask:.2f}</small>
+            </div>
+        </div>
+        <div class="col">
+            <div class="card p-3 h-100">
                 <div class="metric-title">Alpaca Equity</div>
                 <div class="metric-value text-white">{equity_str}</div>
                 <small class="text-secondary">Available Cash: {cash_str}</small>
             </div>
         </div>
-        <div class="col-md-3 col-sm-6">
-            <div class="card p-3">
+        <div class="col">
+            <div class="card p-3 h-100">
                 <div class="metric-title">Live Position ({symbol_esc})</div>
                 <div class="metric-value text-info">{format_qty_display(broker_qty)}</div>
                 <small class="text-secondary">Value: ${broker_mv:,.2f} &bull; <span class="{upl_class}">Unr. P&amp;L: ${broker_upl:+.2f}</span></small>
             </div>
         </div>
-        <div class="col-md-3 col-sm-6">
-            <div class="card p-3">
+        <div class="col">
+            <div class="card p-3 h-100">
                 <div class="metric-title">Protected in Exit Orders</div>
                 <div class="metric-value text-warning">{format_qty_display(broker_locked)}</div>
                 <small class="text-secondary">{len(broker_open)} open broker order(s) &bull; Tracked: {format_qty_display(tracked_qty)}</small>
             </div>
         </div>
-        <div class="col-md-3 col-sm-6">
-            <div class="card p-3">
+        <div class="col">
+            <div class="card p-3 h-100">
                 <div class="metric-title">Unprotected (Free Qty)</div>
                 <div class="metric-value {avail_class}">{format_qty_display(broker_avail)}</div>
                 <small class="text-secondary">Sync Status: {sync_badge_html}</small>
