@@ -22,10 +22,10 @@ body {
     font-size: 1.85rem;
     font-weight: 700;
 }
-.price-state-expensive { color: #fdba74 !important; }
-.price-state-cheap { color: #7dd3fc !important; }
-.price-state-anomaly { color: #6ee7b7 !important; }
-.price-state-cb { color: #fca5a5 !important; }
+.price-state-expensive { color: #f59e0b !important; }
+.price-state-cheap { color: #f59e0b !important; }
+.price-state-anomaly { color: #10b981 !important; }
+.price-state-cb { color: #ef4444 !important; }
 .price-state-tag {
     font-size: 0.72rem;
     font-weight: 600;

@@ -307,7 +307,7 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
     <meta http-equiv="refresh" content="30">
     <title>Anomalies Trading Engine v2.0 | Quantitative Dashboard</title>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
-    <link rel="stylesheet" href="/static/dashboard.css?v=3">
+    <link rel="stylesheet" href="/static/dashboard.css?v=4">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body class="py-4">
