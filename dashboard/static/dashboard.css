@@ -1,0 +1,48 @@
+body {
+    background-color: #0b0f19;
+    color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.card {
+    background-color: #151d2f;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
+}
+.card-asset-price {
+    border: 1.5px dashed #f59e0b;
+}
+.metric-title {
+    font-size: 0.85rem;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+.metric-value {
+    font-size: 1.85rem;
+    font-weight: 700;
+}
+.price-state-expensive { color: #f97316 !important; }
+.price-state-cheap { color: #38bdf8 !important; }
+.price-state-anomaly { color: #10b981 !important; }
+.price-state-cb { color: #ef4444 !important; }
+.price-state-tag {
+    font-size: 0.72rem;
+    font-weight: 600;
+}
+.badge-success { background-color: #10b981; color: white; }
+.badge-warning { background-color: #f59e0b; color: white; }
+.badge-danger { background-color: #ef4444; color: white; }
+.badge-info { background-color: #3b82f6; color: white; }
+.table-dark {
+    --bs-table-bg: #151d2f;
+    --bs-table-striped-bg: #1a2337;
+    --bs-table-border-color: #1e293b;
+}
+.text-success { color: #10b981 !important; }
+.text-danger { color: #ef4444 !important; }
+.chart-container {
+    position: relative;
+    height: 280px;
+}
+.badge-secondary { background-color: #64748b; color: white; }
