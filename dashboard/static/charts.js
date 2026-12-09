@@ -8,7 +8,39 @@
     var labels = JSON.parse(el.getAttribute("data-labels") || "[1]");
     var cumPnl = JSON.parse(el.getAttribute("data-pnl") || "[0]");
     var drawdown = JSON.parse(el.getAttribute("data-dd") || "[0]");
+    var benchPnl = JSON.parse(el.getAttribute("data-benchmark-pnl") || "[]");
+    var benchPrice = JSON.parse(el.getAttribute("data-benchmark-price") || "[]");
+    var symbol = el.getAttribute("data-symbol") || "Asset";
+    var startEquity = parseFloat(el.getAttribute("data-start-equity") || "0") || 0;
+    var hasBench = Array.isArray(benchPnl) && benchPnl.length === labels.length && benchPnl.length > 0;
     var dense = labels.length > 40;
+
+    var pnlDatasets = [{
+        label: "Bot Cumulative P&L ($)",
+        data: cumPnl,
+        borderColor: "#10b981",
+        backgroundColor: "rgba(16, 185, 129, 0.12)",
+        borderWidth: 2,
+        pointRadius: dense ? 0 : 2.5,
+        pointHoverRadius: 4,
+        fill: true,
+        tension: 0.15
+    }];
+
+    if (hasBench) {
+        pnlDatasets.push({
+            label: symbol + " Buy & Hold ($)",
+            data: benchPnl,
+            borderColor: "#f59e0b",
+            backgroundColor: "transparent",
+            borderWidth: 1.8,
+            borderDash: [5, 4],
+            pointRadius: 0,
+            pointHoverRadius: 4,
+            fill: false,
+            tension: 0.15
+        });
+    }
 
     var pnlCanvas = document.getElementById("pnlChart");
     if (pnlCanvas) {
@@ -16,17 +48,7 @@
             type: "line",
             data: {
                 labels: labels,
-                datasets: [{
-                    label: "Cumulative P&L ($)",
-                    data: cumPnl,
-                    borderColor: "#10b981",
-                    backgroundColor: "rgba(16, 185, 129, 0.12)",
-                    borderWidth: 2,
-                    pointRadius: dense ? 0 : 2.5,
-                    pointHoverRadius: 4,
-                    fill: true,
-                    tension: 0.15
-                }]
+                datasets: pnlDatasets
             },
             options: {
                 responsive: true,
@@ -45,7 +67,31 @@
                         }
                     }
                 },
-                plugins: { legend: { display: false } }
+                plugins: {
+                    legend: {
+                        display: hasBench,
+                        labels: { color: "#cbd5e1", boxWidth: 18, padding: 14 }
+                    },
+                    tooltip: {
+                        callbacks: {
+                            label: function (ctx) {
+                                var v = Number(ctx.parsed.y || 0);
+                                var sign = v >= 0 ? "+" : "-";
+                                var usd = sign + "$" + Math.abs(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                                var pctStr = "";
+                                if (startEquity > 0) {
+                                    var pct = (v / startEquity) * 100.0;
+                                    pctStr = " (" + (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%)";
+                                }
+                                var pxStr = "";
+                                if (ctx.datasetIndex === 1 && Array.isArray(benchPrice) && benchPrice[ctx.dataIndex] !== undefined) {
+                                    pxStr = " @ $" + Number(benchPrice[ctx.dataIndex]).toFixed(2);
+                                }
+                                return ctx.dataset.label + ": " + usd + pctStr + pxStr;
+                            }
+                        }
+                    }
+                }
             }
         });
     }

@@ -9,7 +9,8 @@ use crate::engine::reconciliation::{
     reconcile_and_maintain_positions, ReconciliationTiming,
 };
 use crate::metrics::{
-    compute_performance_metrics, compute_portfolio_history_metrics, PerformanceMetrics,
+    attach_asset_benchmark, compute_performance_metrics, compute_portfolio_history_metrics,
+    PerformanceMetrics,
 };
 use crate::model::{
     decimal_from_f64_clean, decimal_to_f64, AdaptiveKalmanFilter, FeeTracker,
@@ -66,6 +67,7 @@ pub struct TradingEngine<C: AlpacaApi> {
     fee_tracker: FeeTracker,
     trades_history: Vec<TradeRecord>,
     portfolio_history: Option<PortfolioHistory>,
+    asset_daily_closes: Vec<(String, f64)>,
     last_ph_fetch: Option<Instant>,
     circuit_breaker_active: bool,
     timing: EngineTiming,
@@ -123,6 +125,7 @@ impl<C: AlpacaApi> TradingEngine<C> {
             fee_tracker: FeeTracker::new(),
             trades_history,
             portfolio_history: None,
+            asset_daily_closes: Vec::new(),
             last_ph_fetch: None,
             circuit_breaker_active: false,
             timing,
@@ -182,23 +185,10 @@ impl<C: AlpacaApi> TradingEngine<C> {
             self.calibrate_fee_tier_from_startup_cfee().await;
         }
 
-        match self.client.get_portfolio_history("1A", "1D").await {
-            Ok(ph) => {
-                let count = ph.equity.len();
-                self.portfolio_history = Some(ph);
-                self.last_ph_fetch = Some(Instant::now());
-                info!(
-                    "[PORTFOLIO HISTORY] Loaded {} official Alpaca daily equity points.",
-                    count
-                );
-            }
-            Err(e) => {
-                warn!("Could not load initial Alpaca portfolio history: {}", e);
-            }
-        }
+        self.refresh_portfolio_and_benchmark(true).await;
 
         let now = Utc::now();
-        let metrics = self.compute_current_metrics(None, now);
+        let metrics = self.compute_current_metrics(None, None, now);
         if let Err(e) = self.store.save_metrics(&metrics) {
             warn!("Failed to persist initial metrics.json: {}", e);
         }
@@ -303,20 +293,79 @@ impl<C: AlpacaApi> TradingEngine<C> {
         }
     }
 
+    async fn refresh_portfolio_and_benchmark(&mut self, log_loaded: bool) {
+        match self.client.get_portfolio_history("1A", "1D").await {
+            Ok(ph) => {
+                let count = ph.equity.len();
+                let start_date_opt = ph
+                    .timestamp
+                    .iter()
+                    .zip(ph.equity.iter())
+                    .find_map(|(&ts, &eq_opt)| {
+                        eq_opt
+                            .filter(|&e| e.is_finite() && e > 0.0)
+                            .and_then(|_| DateTime::<Utc>::from_timestamp(ts, 0))
+                            .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    });
+                self.portfolio_history = Some(ph);
+                self.last_ph_fetch = Some(Instant::now());
+                if log_loaded {
+                    info!(
+                        "[PORTFOLIO HISTORY] Loaded {} official Alpaca daily equity points.",
+                        count
+                    );
+                }
+
+                if let Some(start_date) = start_date_opt {
+                    match self
+                        .client
+                        .get_daily_close_series(&self.params.symbol, &start_date)
+                        .await
+                    {
+                        Ok(bars) if !bars.is_empty() => {
+                            if log_loaded {
+                                info!(
+                                    "[BENCHMARK] Loaded {} daily {} bars since {}.",
+                                    bars.len(),
+                                    self.params.symbol,
+                                    start_date
+                                );
+                            }
+                            self.asset_daily_closes = bars;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            warn!(
+                                "Could not fetch daily benchmark bars for {}: {}",
+                                self.params.symbol, e
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Refreshing Alpaca portfolio history failed: {}", e);
+            }
+        }
+    }
+
     fn compute_current_metrics(
         &self,
         live_equity: Option<f64>,
+        live_asset_price: Option<f64>,
         now_dt: DateTime<Utc>,
     ) -> PerformanceMetrics {
         if let Some(ref ph) = self.portfolio_history {
             if !ph.equity.is_empty() {
-                return compute_portfolio_history_metrics(
+                let mut metrics = compute_portfolio_history_metrics(
                     ph,
                     live_equity,
                     &self.trades_history,
                     DEFAULT_RISK_FREE_RATE,
                     now_dt,
                 );
+                attach_asset_benchmark(&mut metrics, &self.asset_daily_closes, live_asset_price, now_dt);
+                return metrics;
             }
         }
         compute_performance_metrics(
@@ -412,15 +461,7 @@ impl<C: AlpacaApi> TradingEngine<C> {
             .last_ph_fetch
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(PORTFOLIO_HISTORY_REFRESH_SECS));
         if should_refresh_ph {
-            match self.client.get_portfolio_history("1A", "1D").await {
-                Ok(ph) => {
-                    self.portfolio_history = Some(ph);
-                    self.last_ph_fetch = Some(Instant::now());
-                }
-                Err(e) => {
-                    warn!("Refreshing Alpaca portfolio history failed: {}", e);
-                }
-            }
+            self.refresh_portfolio_and_benchmark(false).await;
         }
 
         // 2. Fetch live quote & update Adaptive 1D Kalman Filter + Regime Notional Controller
@@ -662,7 +703,7 @@ impl<C: AlpacaApi> TradingEngine<C> {
 
         // 5. Compute & atomically persist metrics.json
         let live_eq_now = broker_telemetry.broker_account.equity;
-        let metrics = self.compute_current_metrics(live_eq_now, now_dt);
+        let metrics = self.compute_current_metrics(live_eq_now, Some(mid_f), now_dt);
         if let Err(e) = self.store.save_metrics(&metrics) {
             warn!("Failed to persist metrics.json: {}", e);
         }

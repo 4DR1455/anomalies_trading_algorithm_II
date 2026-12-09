@@ -35,6 +35,12 @@ pub struct PerformanceMetrics {
     pub equity_series: Option<Vec<f64>>,
     pub cumulative_pnl_series: Vec<f64>,
     pub drawdown_series: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_benchmark_pnl_series: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_benchmark_price_series: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_benchmark_return_pct: Option<f64>,
     pub timestamp: String,
 }
 
@@ -94,6 +100,9 @@ pub fn compute_performance_metrics(
             equity_series: None,
             cumulative_pnl_series: vec![0.0],
             drawdown_series: vec![0.0],
+            asset_benchmark_pnl_series: None,
+            asset_benchmark_price_series: None,
+            asset_benchmark_return_pct: None,
             timestamp: now_utc.to_rfc3339(),
         };
     }
@@ -200,6 +209,9 @@ pub fn compute_performance_metrics(
         equity_series: None,
         cumulative_pnl_series: cumulative_pnl.into_iter().map(round2).collect(),
         drawdown_series: drawdown_pct_series.into_iter().map(round2).collect(),
+        asset_benchmark_pnl_series: None,
+        asset_benchmark_price_series: None,
+        asset_benchmark_return_pct: None,
         timestamp: now_utc.to_rfc3339(),
     }
 }
@@ -337,8 +349,76 @@ pub fn compute_portfolio_history_metrics(
         equity_series: Some(eq_arr.into_iter().map(round2).collect()),
         cumulative_pnl_series: cum_pnl.into_iter().map(round2).collect(),
         drawdown_series: dd_pct_series.into_iter().map(round2).collect(),
+        asset_benchmark_pnl_series: None,
+        asset_benchmark_price_series: None,
+        asset_benchmark_return_pct: None,
         timestamp: now_utc.to_rfc3339(),
     }
+}
+
+/// Overlays a Buy & Hold benchmark series for the traded asset onto `PerformanceMetrics`,
+/// scaled to the exact same `start_equity` on `chart_labels[0]` so both curves start at `$0`
+/// on the Cumulative P&L chart.
+pub fn attach_asset_benchmark(
+    metrics: &mut PerformanceMetrics,
+    daily_closes: &[(String, f64)],
+    live_price: Option<f64>,
+    now_utc: DateTime<Utc>,
+) {
+    let Some(labels) = metrics.chart_labels.as_ref() else {
+        return;
+    };
+    let Some(start_equity) = metrics.start_equity.filter(|&e| e.is_finite() && e > 0.0) else {
+        return;
+    };
+    if labels.is_empty() {
+        return;
+    }
+
+    let mut price_by_date: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
+    for (date, price) in daily_closes {
+        if date.len() >= 10 && price.is_finite() && *price > 0.0 {
+            price_by_date.insert(date[..10].to_string(), *price);
+        }
+    }
+    if let Some(lp) = live_price.filter(|&p| p.is_finite() && p > 0.0) {
+        price_by_date.insert(now_utc.format("%Y-%m-%d").to_string(), lp);
+    }
+    if price_by_date.is_empty() {
+        return;
+    }
+
+    let first_known_price = *price_by_date.values().next().unwrap_or(&0.0);
+    if !first_known_price.is_finite() || first_known_price <= 0.0 {
+        return;
+    }
+
+    let mut aligned_prices: Vec<f64> = Vec::with_capacity(labels.len());
+    for label in labels {
+        let px = price_by_date
+            .range(..=label.clone())
+            .next_back()
+            .map(|(_, &p)| p)
+            .unwrap_or(first_known_price);
+        aligned_prices.push(px);
+    }
+
+    let p0 = aligned_prices[0];
+    if !p0.is_finite() || p0 <= 0.0 {
+        return;
+    }
+
+    let pnl_series: Vec<f64> = aligned_prices
+        .iter()
+        .map(|&p| round2(start_equity * (p / p0 - 1.0)))
+        .collect();
+    let p_last = *aligned_prices.last().unwrap_or(&p0);
+    let return_pct = round2((p_last / p0 - 1.0) * 100.0);
+
+    metrics.asset_benchmark_pnl_series = Some(pnl_series);
+    metrics.asset_benchmark_price_series = Some(aligned_prices.into_iter().map(round2).collect());
+    metrics.asset_benchmark_return_pct = Some(return_pct);
 }
 
 #[cfg(test)]
@@ -388,5 +468,46 @@ mod tests {
             ])
         );
         assert!(m.sharpe_ratio > 0.0);
+    }
+
+    #[test]
+    fn test_attach_asset_benchmark_aligns_forward_fills_and_updates_live_price() {
+        let ph = PortfolioHistory {
+            timestamp: vec![
+                1770681600, // 2026-02-10 ($100,000)
+                1770768000, // 2026-02-11 ($105,000)
+                1770854400, // 2026-02-12 ($102,000)
+                1770940800, // 2026-02-13 ($110,000)
+            ],
+            equity: vec![
+                Some(100_000.0),
+                Some(105_000.0),
+                Some(102_000.0),
+                Some(110_000.0),
+            ],
+            ..Default::default()
+        };
+        let now = DateTime::parse_from_rfc3339("2026-02-13T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut m = compute_portfolio_history_metrics(&ph, None, &[], 0.04, now);
+
+        // Missing 2026-02-12 bar tests forward-fill; live_price overrides 2026-02-13
+        let bars = vec![
+            ("2026-02-10".to_string(), 100.0),
+            ("2026-02-11".to_string(), 90.0),
+            ("2026-02-13".to_string(), 85.0),
+        ];
+        attach_asset_benchmark(&mut m, &bars, Some(80.0), now);
+
+        assert_eq!(
+            m.asset_benchmark_pnl_series,
+            Some(vec![0.0, -10_000.0, -10_000.0, -20_000.0])
+        );
+        assert_eq!(
+            m.asset_benchmark_price_series,
+            Some(vec![100.0, 90.0, 90.0, 80.0])
+        );
+        assert_eq!(m.asset_benchmark_return_pct, Some(-20.0));
     }
 }

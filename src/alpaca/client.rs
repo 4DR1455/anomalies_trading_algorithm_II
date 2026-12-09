@@ -107,6 +107,18 @@ pub trait AlpacaApi: Send + Sync {
             self.get_account_activities(activity_types, after).await
         }
     }
+
+    /// Fetches daily `(YYYY-MM-DD, close_price)` bars for `symbol` starting at `start_date`
+    /// (`YYYY-MM-DD`) so the dashboard can overlay asset Buy & Hold performance alongside
+    /// the bot's cumulative P&L. Default implementation returns an empty vector so existing
+    /// mock brokers remain 100% compatible.
+    async fn get_daily_close_series(
+        &self,
+        _symbol: &str,
+        _start_date: &str,
+    ) -> Result<Vec<(String, f64)>, AlpacaError> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -448,5 +460,76 @@ impl AlpacaApi for AlpacaClient {
         }
 
         Ok(all_activities)
+    }
+
+    async fn get_daily_close_series(
+        &self,
+        symbol: &str,
+        start_date: &str,
+    ) -> Result<Vec<(String, f64)>, AlpacaError> {
+        let is_crypto = symbol.contains('/');
+        let mut points: Vec<(String, f64)> = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+
+        for _ in 0..5 {
+            let mut url = if is_crypto {
+                format!(
+                    "{}/v1beta3/crypto/us/bars?symbols={}&timeframe=1Day&start={}T00:00:00Z&limit=1000",
+                    self.data_base_url, symbol, start_date
+                )
+            } else {
+                format!(
+                    "{}/v2/stocks/{}/bars?timeframe=1Day&start={}T00:00:00Z&limit=1000&feed=iex",
+                    self.data_base_url, symbol, start_date
+                )
+            };
+            if let Some(ref tok) = page_token {
+                url.push_str(&format!("&page_token={}", tok));
+            }
+
+            let (status, text) = self.send_with_retry(Method::GET, &url, None).await?;
+            if !status.is_success() {
+                return Err(AlpacaError::ApiStatus {
+                    status,
+                    message: text,
+                });
+            }
+
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            let bars_opt = if is_crypto {
+                val.get("bars")
+                    .and_then(|b| b.get(symbol))
+                    .and_then(|arr| arr.as_array())
+            } else {
+                val.get("bars").and_then(|arr| arr.as_array())
+            };
+
+            if let Some(bars) = bars_opt {
+                for bar in bars {
+                    let Some(ts_str) = bar.get("t").and_then(|t| t.as_str()) else {
+                        continue;
+                    };
+                    let Some(close) = bar.get("c").and_then(|c| c.as_f64()) else {
+                        continue;
+                    };
+                    if ts_str.len() >= 10 && close.is_finite() && close > 0.0 {
+                        points.push((ts_str[..10].to_string(), close));
+                    }
+                }
+            }
+
+            let next_tok = val
+                .get("next_page_token")
+                .and_then(|t| t.as_str())
+                .filter(|t| !t.is_empty())
+                .map(|s| s.to_string());
+            match next_tok {
+                Some(tok) if seen_tokens.insert(tok.clone()) => page_token = Some(tok),
+                _ => break,
+            }
+        }
+
+        Ok(points)
     }
 }

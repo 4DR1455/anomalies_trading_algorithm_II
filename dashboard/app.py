@@ -220,6 +220,21 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
     pnl_attr = html.escape(json.dumps(cum_pnl), quote=True)
     dd_attr = html.escape(json.dumps(drawdown), quote=True)
 
+    bench_pnl = metrics.get("asset_benchmark_pnl_series")
+    bench_price = metrics.get("asset_benchmark_price_series")
+    bench_ret_pct = metrics.get("asset_benchmark_return_pct")
+    start_equity_val = float(metrics.get("start_equity") or 0.0)
+    has_benchmark = (
+        isinstance(bench_pnl, list)
+        and len(bench_pnl) == len(x_labels)
+        and len(bench_pnl) > 0
+    )
+    bench_pnl_attr = html.escape(json.dumps(bench_pnl if has_benchmark else []), quote=True)
+    bench_price_attr = html.escape(
+        json.dumps(bench_price if (has_benchmark and isinstance(bench_price, list) and len(bench_price) == len(x_labels)) else []),
+        quote=True,
+    )
+
     symbol_esc = html.escape(str(telemetry.get("symbol", "SOL/USD")))
     snap_esc = html.escape(str(telemetry.get("timestamp", ""))[:19].replace("T", " "))
     best_bid = float(telemetry.get("best_bid") or 0.0)
@@ -242,7 +257,13 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
     if is_alpaca_history:
         ret_str = f" ({float(total_return_pct):+.2f}%)" if total_return_pct is not None else ""
         pnl_sub = f"Since {start_date_esc}{ret_str}"
-        pnl_chart_title = f"Cumulative Portfolio P&amp;L ($) &mdash; Alpaca Official History (since {start_date_esc})"
+        if has_benchmark and bench_ret_pct is not None:
+            pnl_chart_title = (
+                f"Cumulative Portfolio P&amp;L ($) &mdash; Bot vs {symbol_esc} Buy &amp; Hold "
+                f"({float(bench_ret_pct):+.2f}% since {start_date_esc})"
+            )
+        else:
+            pnl_chart_title = f"Cumulative Portfolio P&amp;L ($) &mdash; Alpaca Official History (since {start_date_esc})"
     else:
         fees_note = f" | Fees: ${total_fees:.2f}" if total_fees > 0 else ""
         pnl_sub = f"{completed_cnt} closed{fees_note}"
@@ -460,7 +481,7 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
         </a>
     </div>
 </div>
-<div id="chart-payload" data-labels="{labels_attr}" data-pnl="{pnl_attr}" data-dd="{dd_attr}"></div>
+<div id="chart-payload" data-labels="{labels_attr}" data-pnl="{pnl_attr}" data-dd="{dd_attr}" data-benchmark-pnl="{bench_pnl_attr}" data-benchmark-price="{bench_price_attr}" data-symbol="{symbol_esc}" data-start-equity="{start_equity_val:.2f}"></div>
 <script src="/static/charts.js"></script>
 </body>
 </html>
