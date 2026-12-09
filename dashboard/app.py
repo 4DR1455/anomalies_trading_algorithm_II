@@ -235,7 +235,14 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
         quote=True,
     )
 
-    symbol_esc = html.escape(str(telemetry.get("symbol", "SOL/USD")))
+    symbol_raw = str(telemetry.get("symbol", "SOL/USD")).strip() or "SOL/USD"
+    symbol_esc = html.escape(symbol_raw)
+    if "/" in symbol_raw:
+        alpaca_slug = html.escape(symbol_raw.replace("/", ""), quote=True)
+        alpaca_asset_url = f"https://app.alpaca.markets/crypto/{alpaca_slug}"
+    else:
+        alpaca_slug = html.escape(symbol_raw, quote=True)
+        alpaca_asset_url = f"https://app.alpaca.markets/trade/{alpaca_slug}"
     snap_esc = html.escape(str(telemetry.get("timestamp", ""))[:19].replace("T", " "))
     best_bid = float(telemetry.get("best_bid") or 0.0)
     best_ask = float(telemetry.get("best_ask") or 0.0)
@@ -302,7 +309,7 @@ def render_dashboard_html(telemetry: dict, metrics: dict) -> str:
                 <span>GitHub</span>
             </a>
             <div class="text-end">
-                <span class="badge bg-primary px-3 py-2">Symbol: {symbol_esc}</span>
+                <a href="{alpaca_asset_url}" target="_blank" rel="noopener noreferrer" class="badge bg-primary px-3 py-2 text-decoration-none" title="Open {symbol_esc} on Alpaca Markets">Symbol: {symbol_esc} &#8599;</a>
                 {sync_badge_html}
                 <div class="small text-secondary mt-1">Snapshot: {snap_esc} UTC</div>
             </div>
