@@ -10,7 +10,7 @@ body {
     box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
 }
 .card-asset-price {
-    border: 1.5px dashed #f59e0b;
+    border: 2.5px dashed #f59e0b;
 }
 .metric-title {
     font-size: 0.85rem;
@@ -22,10 +22,10 @@ body {
     font-size: 1.85rem;
     font-weight: 700;
 }
-.price-state-expensive { color: #f97316 !important; }
-.price-state-cheap { color: #38bdf8 !important; }
-.price-state-anomaly { color: #10b981 !important; }
-.price-state-cb { color: #ef4444 !important; }
+.price-state-expensive { color: #fdba74 !important; }
+.price-state-cheap { color: #7dd3fc !important; }
+.price-state-anomaly { color: #6ee7b7 !important; }
+.price-state-cb { color: #fca5a5 !important; }
 .price-state-tag {
     font-size: 0.72rem;
     font-weight: 600;
