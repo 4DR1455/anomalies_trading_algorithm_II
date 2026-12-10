@@ -1,3 +1,4 @@
+use anomalies_trading_engine::alpaca::{spawn_quote_stream, QuoteCache};
 use anomalies_trading_engine::config::AppConfig;
 use anomalies_trading_engine::engine::TradingEngine;
 use std::env;
@@ -18,7 +19,7 @@ async fn main() {
         .with_thread_ids(false)
         .init();
 
-    info!("Initializing Anomalies Trading Engine v2.1 (Rust 2021 + Exact Decimal + Reconciled)...");
+    info!("Initializing Anomalies Trading Engine v2.1 (Rust 2021 + Exact Decimal + WebSocket + Reconciled)...");
 
     let args: Vec<String> = env::args().collect();
     let mut params_file = "params.json".to_string();
@@ -70,7 +71,7 @@ async fn main() {
         config.params.stale_order_max_age_seconds
     );
 
-    let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(2);
+    let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     // Spawn graceful SIGINT + SIGTERM handler
@@ -82,6 +83,17 @@ async fn main() {
         let _ = tx_signal.send(());
     });
 
+    let ws_creds = config.credentials.clone();
+    let ws_symbols = vec![config.params.symbol.clone()];
+    let quote_cache = Arc::new(QuoteCache::new());
+    let _ws_handle = spawn_quote_stream(
+        ws_creds,
+        ws_symbols,
+        Arc::clone(&quote_cache),
+        shutdown_tx.subscribe(),
+        Arc::clone(&shutdown_flag),
+    );
+
     let mut engine = match TradingEngine::new(config) {
         Ok(eng) => eng,
         Err(e) => {
@@ -89,6 +101,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    engine.set_quote_cache(quote_cache);
 
     engine.start(shutdown_rx, shutdown_flag).await;
 

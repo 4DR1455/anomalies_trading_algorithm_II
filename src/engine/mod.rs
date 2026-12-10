@@ -1,7 +1,9 @@
 pub mod hunt;
 pub mod reconciliation;
 
-use crate::alpaca::{AlpacaApi, AlpacaClient, PortfolioHistory};
+use crate::alpaca::{
+    AlpacaApi, AlpacaClient, PortfolioHistory, QuoteCache, QuoteDetail, DEFAULT_WS_STALE_SECS,
+};
 use crate::config::{AppConfig, StrategyParams};
 use crate::engine::hunt::{execute_hunt_with_notional_cap, HuntTiming};
 use crate::engine::reconciliation::{
@@ -69,6 +71,7 @@ pub struct TradingEngine<C: AlpacaApi> {
     portfolio_history: Option<PortfolioHistory>,
     asset_daily_closes: Vec<(String, f64)>,
     last_ph_fetch: Option<Instant>,
+    quote_cache: Option<Arc<QuoteCache>>,
     circuit_breaker_active: bool,
     timing: EngineTiming,
 }
@@ -127,9 +130,16 @@ impl<C: AlpacaApi> TradingEngine<C> {
             portfolio_history: None,
             asset_daily_closes: Vec::new(),
             last_ph_fetch: None,
+            quote_cache: None,
             circuit_breaker_active: false,
             timing,
         }
+    }
+
+    /// Attaches a live WebSocket `QuoteCache` for zero-REST quote reads and instant
+    /// sub-30s anomaly detection (Option 1A: 30s Kalman/Regime clock preserved).
+    pub fn set_quote_cache(&mut self, cache: Arc<QuoteCache>) {
+        self.quote_cache = Some(cache);
     }
 
     pub fn params(&self) -> &StrategyParams {
@@ -412,18 +422,151 @@ impl<C: AlpacaApi> TradingEngine<C> {
                 break;
             }
 
-            let elapsed = cycle_start.elapsed();
-            if elapsed < cycle_duration {
-                let remaining = cycle_duration - elapsed;
-                tokio::select! {
-                    _ = shutdown_rx.recv() => {
-                        info!("Graceful shutdown signal received during cycle sleep.");
-                        self.persist_shutdown_state();
-                        break;
+            while cycle_start.elapsed() < cycle_duration {
+                let remaining = cycle_duration.saturating_sub(cycle_start.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                if let Some(cache) = self.quote_cache.clone() {
+                    let sym = self.params.symbol.clone();
+                    tokio::select! {
+                        _ = shutdown_rx.recv() => {
+                            info!("Graceful shutdown signal received during cycle sleep.");
+                            self.persist_shutdown_state();
+                            return;
+                        }
+                        _ = sleep(remaining) => {
+                            break;
+                        }
+                        _ = cache.notified() => {
+                            if shutdown_flag.load(Ordering::Relaxed) {
+                                self.persist_shutdown_state();
+                                return;
+                            }
+                            if let Some(live_quote) = cache.get_fresh(&sym, Duration::from_secs(DEFAULT_WS_STALE_SECS)) {
+                                if let Err(e) = self.check_realtime_anomaly_tick(live_quote, Utc::now(), Some(&shutdown_flag)).await {
+                                    warn!("[WS] Real-time anomaly check error for {}: {}", sym, e);
+                                }
+                            }
+                        }
                     }
-                    _ = sleep(remaining) => {}
+                } else {
+                    tokio::select! {
+                        _ = shutdown_rx.recv() => {
+                            info!("Graceful shutdown signal received during cycle sleep.");
+                            self.persist_shutdown_state();
+                            return;
+                        }
+                        _ = sleep(remaining) => {
+                            break;
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// Option 1A sub-30s real-time anomaly detector: evaluates a live WebSocket quote against
+    /// the latest 30s Kalman `fair_price` **without** mutating Kalman `x_hat` or `RegimeNotionalController`.
+    /// Returns `Ok(true)` if a new Market Hunt was executed.
+    pub async fn check_realtime_anomaly_tick(
+        &mut self,
+        quote: QuoteDetail,
+        now_dt: DateTime<Utc>,
+        shutdown_flag: Option<&AtomicBool>,
+    ) -> Result<bool, String> {
+        if !self.filter.is_initialized() {
+            return Ok(false);
+        }
+        let fair_price_f = self.filter.state().x_hat;
+        if !fair_price_f.is_finite() || fair_price_f <= 0.0 {
+            return Ok(false);
+        }
+
+        let bid_f = decimal_to_f64(quote.bid_price);
+        let ask_f = decimal_to_f64(quote.ask_price);
+        if !bid_f.is_finite() || !ask_f.is_finite() || bid_f <= 0.0 || ask_f <= bid_f {
+            return Ok(false);
+        }
+
+        let mid_f = 0.5 * (bid_f + ask_f);
+        let undervaluation_margin = (fair_price_f - mid_f) / fair_price_f;
+
+        if undervaluation_margin > self.params.max_margin {
+            if !self.circuit_breaker_active {
+                self.circuit_breaker_active = true;
+                warn!(
+                    "[WS CIRCUIT BREAKER] Real-time deviation {:.4}% > {:.4}%. Halting entries.",
+                    undervaluation_margin * 100.0,
+                    self.params.max_margin * 100.0
+                );
+            }
+            return Ok(false);
+        }
+
+        if self.circuit_breaker_active || undervaluation_margin < self.params.min_margin {
+            return Ok(false);
+        }
+
+        if self.params.min_entry_spacing_seconds > 0 {
+            if let Some(last_fill_dt) = last_bot_buy_fill_time(&self.trades_history) {
+                let elapsed = (now_dt - last_fill_dt).num_seconds();
+                if elapsed < self.params.min_entry_spacing_seconds as i64 {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let hunt_cap_usd = self.regime_ctrl.current_hunt_cap_usd();
+        let total_exposure_cap_usd = self.regime_ctrl.current_total_exposure_cap_usd();
+        let active_exposure_usd: Decimal = self
+            .trades_history
+            .iter()
+            .filter(|h| h.status.is_active())
+            .map(|h| (h.qty - h.filled_exit_qty).max(Decimal::ZERO) * h.buy_price)
+            .sum();
+        let remaining_exposure_usd = (total_exposure_cap_usd - active_exposure_usd).max(Decimal::ZERO);
+        if remaining_exposure_usd < Decimal::from(10) {
+            return Ok(false);
+        }
+
+        info!(
+            "[WS REALTIME ANOMALY] {} Margin {:.4}% >= {:.4}% | Fair=${:.2} Mid=${:.2}",
+            self.params.symbol,
+            undervaluation_margin * 100.0,
+            self.params.min_margin * 100.0,
+            fair_price_f,
+            mid_f
+        );
+
+        match execute_hunt_with_notional_cap(
+            &self.client,
+            &self.params,
+            fair_price_f,
+            &mut self.trades_history,
+            &mut self.fee_tracker,
+            Some(&self.store),
+            now_dt,
+            self.timing.hunt,
+            shutdown_flag,
+            hunt_cap_usd,
+            remaining_exposure_usd,
+        )
+        .await
+        {
+            Ok(Some(_created)) => {
+                self.trades_history =
+                    trim_hunts_preserving_active(&self.trades_history, MAX_TERMINAL_HUNTS);
+                if let Err(e) = self
+                    .store
+                    .save_hunts(&self.trades_history, MAX_TERMINAL_HUNTS)
+                {
+                    error!("Failed to persist hunts_history.json after WS hunt: {}", e);
+                }
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
@@ -464,12 +607,19 @@ impl<C: AlpacaApi> TradingEngine<C> {
             self.refresh_portfolio_and_benchmark(false).await;
         }
 
-        // 2. Fetch live quote & update Adaptive 1D Kalman Filter + Regime Notional Controller
-        let quote = self
-            .client
-            .get_latest_quote(&symbol)
-            .await
-            .map_err(|e| format!("Failed to fetch quote for {}: {}", symbol, e))?;
+        // 2. Fetch live quote (WebSocket RAM cache first -> automatic REST fallback) & update 30s Kalman + Regime
+        let quote = match self
+            .quote_cache
+            .as_ref()
+            .and_then(|c| c.get_fresh(&symbol, Duration::from_secs(DEFAULT_WS_STALE_SECS)))
+        {
+            Some(ws_q) => ws_q,
+            None => self
+                .client
+                .get_latest_quote(&symbol)
+                .await
+                .map_err(|e| format!("Failed to fetch quote for {}: {}", symbol, e))?,
+        };
 
         let bid_d = quote.bid_price;
         let ask_d = quote.ask_price;
